@@ -212,6 +212,27 @@ impl ExperimentCatalog {
                 reason: "no experiment catalog".into(),
             });
         }
+        // The Windows VFS creates sidecar locks even for a read-only open.
+        // Reject non-databases before handing them to the VFS.
+        #[cfg(windows)]
+        {
+            use std::io::Read;
+            let mut header = [0; 16];
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut header))
+                .map_err(|error| CoreError::StorageFailed {
+                    operation: "read experiment catalog header",
+                    path: path.display().to_string(),
+                    reason: error.to_string(),
+                })?;
+            if &header != b"SQLite format 3\0" {
+                return Err(CoreError::StorageFailed {
+                    operation: "open experiment catalog",
+                    path: path.display().to_string(),
+                    reason: "invalid database header".into(),
+                });
+            }
+        }
         let location = path.display().to_string();
         let connection = block_on_inline(fsqlite::compat::open_with_flags(
             &location,
@@ -346,7 +367,25 @@ impl ExperimentCatalog {
                 .await
                 .map_err(|error| storage("catalog run", &path, &error))?;
             Ok(())
-        }))
+        }))?;
+        // A killed Windows writer can leave committed rows visible only
+        // in its WAL. Checkpoint before publishing the run to observers.
+        #[cfg(windows)]
+        {
+            let result = block_on_inline(self.connection.query("PRAGMA wal_checkpoint(FULL)"))
+                .map_err(|error| storage("checkpoint experiment catalog", &path, &error))?;
+            let [row] = result.as_slice() else {
+                return Err(malformed("missing WAL checkpoint result"));
+            };
+            if integer(row, 0)? != 0 || integer(row, 1)? != integer(row, 2)? {
+                return Err(CoreError::StorageFailed {
+                    operation: "checkpoint experiment catalog",
+                    path: path.display().to_string(),
+                    reason: "WAL checkpoint incomplete".into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// [`transaction`] on this catalog.

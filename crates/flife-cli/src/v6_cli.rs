@@ -1554,7 +1554,7 @@ pub fn write_v6_epoch_png(
     })
 }
 
-/// Run `field-ecology-v6` on Apple Silicon Metal (`metal`) or Reference CPU (`cpu`).
+/// Run V6 on Apple Metal, Windows Vulkan controllers, or the CPU reference.
 ///
 /// # Errors
 /// Returns [`CoreError`] on config, execution, checkpoint, or I/O failure.
@@ -1732,7 +1732,8 @@ pub fn run_v6_world<F: FnMut(&V6RunRecord)>(
             planes,
             metal_to_cpu_orgs(orgs),
         )?;
-    } else if opts.backend == "cpu" {
+    } else if matches!(opts.backend.as_str(), "cpu" | "vulkan" | "gpu" | "dx12") {
+        let mut device = flife_backend_metal::cellular_device(&opts.backend)?;
         let mut b_win = 0_u64;
         let mut sb_win = 0_u64;
         let mut d_win = 0_u64;
@@ -1741,7 +1742,7 @@ pub fn run_v6_world<F: FnMut(&V6RunRecord)>(
         let mut last_rep_time = Instant::now();
 
         for _ in 0..opts.ticks {
-            let sum = cpu.step()?;
+            let sum = cpu.step_with(&mut device)?;
             b_win += sum.births;
             sb_win += sum.somatic_births;
             d_win += sum.deaths;
@@ -1808,7 +1809,10 @@ pub fn run_v6_world<F: FnMut(&V6RunRecord)>(
     } else {
         return Err(CoreError::InvalidConfig(vec![ConfigIssue {
             path: "backend".into(),
-            problem: format!("expected `metal` or `cpu`, got `{}`", opts.backend),
+            problem: format!(
+                "expected metal, gpu, dx12, vulkan or cpu, got `{}`",
+                opts.backend
+            ),
         }]));
     }
 

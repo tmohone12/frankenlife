@@ -66,8 +66,9 @@ fn v7_cli_end_to_end_presets_run_score_tournament_and_gpu_render() {
     };
     init_v7_checkpoint(&preset, &early_ckpt, &ov_early).expect("early ckpt");
 
+    let backend = if cfg!(windows) { "gpu" } else { "metal" };
     let run_opts = V7RunOptions {
-        backend: "metal".into(),
+        backend: backend.into(),
         ticks: 200,
         report_every: 100,
         out_ckpt: Some(late_ckpt.clone()),
@@ -98,7 +99,7 @@ fn v7_cli_end_to_end_presets_run_score_tournament_and_gpu_render() {
     assert!(!sc.digest.is_empty());
 
     // 4. Head-to-head neutral-arena Darwinian tournament (`early` vs `late`)
-    let tour = run_v7_tournament(&early_ckpt, &late_ckpt, 120, 300, 99001, "metal")
+    let tour = run_v7_tournament(&early_ckpt, &late_ckpt, 120, 300, 99001, backend)
         .expect("v7 tournament");
     assert_eq!(tour.sampled_per_cohort, 300);
     assert_eq!(tour.arena_ticks, 120);

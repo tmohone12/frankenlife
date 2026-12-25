@@ -63,11 +63,14 @@ use flife_manim::{HUD_TEXT_POINTS, HudFont, Motion, Style, Viewport, WorldView, 
 use flife_render::{DISPLAY_PAIR, Epoch, Feed, Lease, Prior, Viewer};
 use flife_runtime::{CommandBook, SessionClosed, SessionConfig};
 use fmn_frame::FrameBuffer;
-use fmn_render::ThreeDJob;
 use fmn_render::metal::{
-    INPUT_QUEUE_CAPACITY, InputEvent, MetalRenderer, MetalReport, NativePreviewRenderer,
-    PixelDensity, PreparedThreeDFrame, PresentOutcome, PresentationState, SurfaceMetrics,
-    ThreeDPipeline,
+    INPUT_QUEUE_CAPACITY, InputEvent, MetalReport, NativePreviewRenderer, PixelDensity,
+    PreparedThreeDFrame, PresentOutcome, PresentationState, SurfaceMetrics,
+};
+#[cfg(not(windows))]
+use fmn_render::{
+    ThreeDJob,
+    metal::{MetalRenderer, ThreeDPipeline},
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -329,6 +332,8 @@ pub struct StudioClosed {
 /// The native Studio host.
 #[derive(Debug)]
 pub struct Studio {
+    #[cfg(windows)]
+    raster: Option<crate::windows::Renderer>,
     target: Target,
     session: SessionThread,
     feed: Feed,
@@ -651,8 +656,24 @@ impl Studio {
         let [width, height] = options
             .size
             .unwrap_or([model.presentation.width, model.presentation.height]);
+        #[cfg(windows)]
+        let raster = if options.controllers == ControllerChoice::Cpu {
+            None
+        } else {
+            crate::windows::Renderer::for_backend(match options.controllers {
+                ControllerChoice::Torch | ControllerChoice::Metal => "auto",
+                other => other.windows_api(),
+            })?
+        };
         // The surface first: without one there is nothing to run for.
         let target = match options.surface {
+            #[cfg(windows)]
+            Surface::Window => Target::Desktop(Box::new(crate::windows::Desktop::open(
+                &options.title,
+                [width, height],
+                options.resizable,
+            )?)),
+            #[cfg(not(windows))]
             Surface::Window => {
                 let mut preview = NativePreviewRenderer::new(width, height, options.title.clone())
                     .map_err(|error| missing(format!("a native Metal preview window: {error}")))?;
@@ -789,6 +810,8 @@ impl Studio {
         controls.set_trail_enabled(config.is_v2_feature_enabled(V2Feature::DualCarrierTrails));
         controls.reserve_moves(INPUT_QUEUE_CAPACITY)?;
         Ok(Self {
+            #[cfg(windows)]
+            raster,
             target,
             session,
             feed,
@@ -924,6 +947,17 @@ impl Studio {
         &self.controllers
     }
 
+    /// Active rasterizer, independent of controller execution.
+    pub fn renderer(&self) -> &'static str {
+        #[cfg(windows)]
+        return self
+            .raster
+            .as_ref()
+            .map_or("cpu", crate::windows::Renderer::api);
+        #[cfg(not(windows))]
+        "metal"
+    }
+
     /// The peak-memory admission the Studio opened under (FL-043).
     #[must_use]
     pub const fn memory(&self) -> &MemoryAdmission {
@@ -972,7 +1006,7 @@ impl Studio {
         self.events.clear();
         let previous_offscreen = match &self.target {
             Target::Offscreen(offscreen) => Some(offscreen.metrics),
-            Target::Window(_) => None,
+            _ => None,
         };
         let state = self.target.poll_input(&mut self.events)?;
         let input_drained_at = Instant::now();
@@ -1637,20 +1671,45 @@ impl Studio {
             }
         } else if let Some(job) = &job {
             let (report, outcome) = match &mut self.target {
+                #[cfg(windows)]
+                Target::Desktop(window) => {
+                    let size = self.view.viewport().drawable();
+                    let pixels = crate::windows::render_view(&mut self.raster, &self.view, job)?;
+                    (None, Some(window.present(&pixels, size)?))
+                }
                 Target::Window(preview) => {
                     let report = preview
                         .render_three_d(job)
                         .map_err(|error| conflict("present a studio frame", error))?;
-                    (report.metal, Some(report.outcome))
+                    (Some(report.metal), Some(report.outcome))
                 }
-                Target::Offscreen(offscreen) => (offscreen.render(job)?, None),
+                #[cfg(windows)]
+                Target::Offscreen(offscreen) => {
+                    offscreen.frame = None;
+                    offscreen.frame = Some(crate::windows::render_view(
+                        &mut self.raster,
+                        &self.view,
+                        job,
+                    )?);
+                    (None, None)
+                }
+                #[cfg(not(windows))]
+                Target::Offscreen(offscreen) => (Some(offscreen.render(job)?), None),
             };
+            #[cfg(windows)]
+            if self.raster.is_some() {
+                let [w, h] = self.view.viewport().drawable();
+                self.tally.readback_bytes = self
+                    .tally
+                    .readback_bytes
+                    .saturating_add(u64::from(w) * u64::from(h) * 4);
+            }
             let this = here(&self.tally, &self.recorded);
             drew = tally_draw(
                 &mut self.tally,
                 &mut self.recorded,
                 self.opened,
-                &report,
+                report.as_ref(),
                 outcome,
                 this,
             );
@@ -1713,6 +1772,9 @@ impl Studio {
     /// # Errors
     /// [`CoreError::StateConflict`] while a frame is in flight.
     pub fn set_pipelined(&mut self, pipelined: bool) -> Result<(), CoreError> {
+        if cfg!(windows) && pipelined {
+            return Err(missing("Metal frame pipelining on Windows".to_owned()));
+        }
         if self.in_flight.is_some() {
             return Err(conflict(
                 "change how studio frames are drawn",
@@ -1923,7 +1985,7 @@ impl Studio {
     pub fn pixel_density(&self) -> PixelDensity {
         match &self.target {
             Target::Window(preview) => preview.pixel_density(),
-            Target::Offscreen(_) => PixelDensity::Backing,
+            _ => PixelDensity::Backing,
         }
     }
 
@@ -1942,14 +2004,14 @@ impl Studio {
     /// [`CoreError::StateConflict`] for a window, whose input is AppKit's.
     pub fn post_input(&mut self, event: InputEvent) -> Result<(), CoreError> {
         match &mut self.target {
-            Target::Window(_) => Err(conflict(
-                "post studio input",
-                "a window's input comes from AppKit",
-            )),
             Target::Offscreen(offscreen) => {
                 offscreen.post(event);
                 Ok(())
             }
+            _ => Err(conflict(
+                "post studio input",
+                "the window receives native input",
+            )),
         }
     }
 
@@ -1960,8 +2022,8 @@ impl Studio {
     #[must_use]
     pub fn last_frame(&self) -> Option<&FrameBuffer> {
         match &self.target {
-            Target::Window(_) => None,
             Target::Offscreen(offscreen) => offscreen.frame.as_ref(),
+            _ => None,
         }
     }
 
@@ -1976,9 +2038,9 @@ impl Studio {
             Target::Window(preview) => preview
                 .post_synthetic(input)
                 .map_err(|error| conflict("post synthetic studio input", error)),
-            Target::Offscreen(_) => Err(conflict(
+            _ => Err(conflict(
                 "post synthetic studio input",
-                "an offscreen studio has no window",
+                "synthetic input requires an AppKit window",
             )),
         }
     }
@@ -2122,6 +2184,9 @@ pub(crate) fn lay_out_overlay(
 /// Where the Studio's frames go ([`Surface`]).
 #[derive(Debug)]
 enum Target {
+    #[cfg(windows)]
+    Desktop(Box<crate::windows::Desktop>),
+    #[cfg_attr(windows, allow(dead_code))]
     Window(NativePreviewRenderer),
     Offscreen(Offscreen),
 }
@@ -2130,6 +2195,8 @@ impl Target {
     /// Drain the input since the last poll into `events`.
     fn poll_input(&mut self, events: &mut Vec<InputEvent>) -> Result<PresentationState, CoreError> {
         match self {
+            #[cfg(windows)]
+            Self::Desktop(window) => Ok(window.poll(events)),
             Self::Window(preview) => preview
                 .poll_input(events)
                 .map_err(|error| conflict("poll the studio window", error)),
@@ -2147,6 +2214,8 @@ impl Target {
 
     fn surface_metrics(&self) -> Result<SurfaceMetrics, CoreError> {
         match self {
+            #[cfg(windows)]
+            Self::Desktop(window) => Ok(window.metrics()),
             Self::Window(preview) => preview
                 .surface_metrics()
                 .map_err(|error| conflict("read the studio surface", error)),
@@ -2156,6 +2225,8 @@ impl Target {
 
     fn input_dropped(&self) -> u64 {
         match self {
+            #[cfg(windows)]
+            Self::Desktop(window) => window.dropped(),
             Self::Window(preview) => preview.input_dropped(),
             Self::Offscreen(offscreen) => offscreen.dropped,
         }
@@ -2163,6 +2234,8 @@ impl Target {
 
     fn close(&mut self) -> Result<(), CoreError> {
         match self {
+            #[cfg(windows)]
+            Self::Desktop(_) => Ok(()),
             Self::Window(preview) => preview
                 .close()
                 .map_err(|error| conflict("close the studio window", error)),
@@ -2174,9 +2247,14 @@ impl Target {
     /// (FL-034), to be completed by [`complete`].
     fn submit(&mut self, prepared: &PreparedThreeDFrame<'_>) -> Result<(), CoreError> {
         match self {
+            #[cfg(windows)]
+            Self::Desktop(_) => Err(missing("Metal frame submission on Windows".to_owned())),
             Self::Window(preview) => preview
                 .submit_three_d(prepared)
                 .map_err(|error| conflict("submit a studio frame", error)),
+            #[cfg(windows)]
+            Self::Offscreen(_) => Err(missing("Metal frame submission on Windows".to_owned())),
+            #[cfg(not(windows))]
             Self::Offscreen(offscreen) => offscreen.submit(prepared),
         }
     }
@@ -2192,6 +2270,8 @@ fn complete(
     flight: InFlight,
 ) -> Result<FrameDraw, CoreError> {
     let (report, outcome) = match target {
+        #[cfg(windows)]
+        Target::Desktop(_) => return Err(missing("Metal presentation on Windows".to_owned())),
         Target::Window(preview) => {
             let report = preview
                 .present_three_d()
@@ -2199,10 +2279,18 @@ fn complete(
                 .ok_or_else(|| conflict("present a studio frame", "no frame was in flight"))?;
             (report.metal, Some(report.outcome))
         }
+        #[cfg(windows)]
+        Target::Offscreen(_) => return Err(missing("Metal readback on Windows".to_owned())),
+        #[cfg(not(windows))]
         Target::Offscreen(offscreen) => (offscreen.collect()?, None),
     };
     Ok(tally_draw(
-        tally, recorded, opened, &report, outcome, flight,
+        tally,
+        recorded,
+        opened,
+        Some(&report),
+        outcome,
+        flight,
     ))
 }
 
@@ -2213,12 +2301,14 @@ fn tally_draw(
     tally: &mut FrameTally,
     recorded: &mut Option<Vec<TimelineRecord>>,
     opened: Instant,
-    report: &MetalReport,
+    report: Option<&MetalReport>,
     outcome: Option<PresentOutcome>,
     frame: InFlight,
 ) -> FrameDraw {
     let completed = Instant::now();
-    tally.count_copies(report);
+    if let Some(report) = report {
+        tally.count_copies(report);
+    }
     let drawn = match outcome {
         Some(PresentOutcome::Presented) => {
             tally.presented += 1;
@@ -2241,7 +2331,7 @@ fn tally_draw(
         };
         recorded.insert(frame.at.min(recorded.len()), draw);
     }
-    let (prepare, device) = route_times(report);
+    let (prepare, device) = report.map_or((None, None), route_times);
     FrameDraw {
         outcome,
         drawn,
@@ -2257,6 +2347,7 @@ fn tally_draw(
 struct Offscreen {
     /// The renderer, lent to a thread while a pipelined frame is drawn
     /// (FL-034).
+    #[cfg(not(windows))]
     renderer: ThreeDPipeline,
     metrics: SurfaceMetrics,
     posted: VecDeque<InputEvent>,
@@ -2268,11 +2359,13 @@ impl Offscreen {
     /// `size` points at `scale` pixels a point, its first poll reporting
     /// the geometry and the focus, as a window's does once it is key.
     fn new(size: [u32; 2], scale: NonZeroU32) -> Result<Self, CoreError> {
+        #[cfg(not(windows))]
         if !MetalRenderer::is_available() {
             return Err(missing(
                 "a Metal device for offscreen studio frames".to_owned(),
             ));
         }
+        #[cfg(not(windows))]
         let renderer = MetalRenderer::new()
             .map_err(|error| missing(format!("a Metal renderer for offscreen frames: {error}")))?;
         let pixels = |points: u32| {
@@ -2301,6 +2394,7 @@ impl Offscreen {
         posted.push_back(InputEvent::Resized(metrics));
         posted.push_back(InputEvent::FocusGained);
         Ok(Self {
+            #[cfg(not(windows))]
             renderer: ThreeDPipeline::new(renderer),
             metrics,
             posted,
@@ -2319,6 +2413,7 @@ impl Offscreen {
 
     /// Render `job` and read it back; the last frame goes first, so one is
     /// held at a time.
+    #[cfg(not(windows))]
     fn render(&mut self, job: &ThreeDJob<'_>) -> Result<MetalReport, CoreError> {
         self.frame = None;
         let (frame, report) = self
@@ -2335,6 +2430,7 @@ impl Offscreen {
     /// this one back, so two are held at most: 8 bytes a pixel, within
     /// the 12 the drawables are admitted at (`memory`'s
     /// `DEVICE_BYTES_PER_PIXEL`).
+    #[cfg(not(windows))]
     fn submit(&mut self, prepared: &PreparedThreeDFrame<'_>) -> Result<(), CoreError> {
         self.renderer
             .submit_rgba8(prepared)
@@ -2342,6 +2438,7 @@ impl Offscreen {
     }
 
     /// Take the frame in flight back, read back, in place of the last.
+    #[cfg(not(windows))]
     fn collect(&mut self) -> Result<MetalReport, CoreError> {
         let (frame, report) = self
             .renderer

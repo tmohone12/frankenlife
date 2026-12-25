@@ -573,11 +573,19 @@ impl V5World {
     ///
     /// # Errors
     /// Returns [`CoreError`] on numerical or conservation invariant failure.
+    pub fn step(&mut self) -> Result<V5TickMetrics, CoreError> {
+        self.step_with(&mut None)
+    }
+
+    /// Advance with the session's optional batch controller.
     #[expect(
         clippy::too_many_lines,
         reason = "single sequential reference oracle keeps all five phases crystal-clear and auditable"
     )]
-    pub fn step(&mut self) -> Result<V5TickMetrics, CoreError> {
+    pub fn step_with(
+        &mut self,
+        device: &mut flife_neural::cellular::Device,
+    ) -> Result<V5TickMetrics, CoreError> {
         let cfg = self.validated.config().clone();
         let v5 = self.v5.clone();
         let mech = &v5.mechanics;
@@ -1001,7 +1009,12 @@ impl V5World {
         let mut sig_flow_sum = CompensatedSum::default();
         let mut live_proj = n_live;
 
-        for i in 0..n_live {
+        // Call in organism order, immediately before the rest of that
+        // organism's spending. Inference reads only the immutable snapshot.
+        let mut settle = |i: usize,
+                          tick_ledger: &mut flife_core::ledger::TickLedger,
+                          pending_energy_deposits: &mut Vec<([f64; 2], f64)>|
+         -> Result<f64, CoreError> {
             let oi = &self.organisms[i];
             let p1 = self.pass1[i];
 
@@ -1148,6 +1161,11 @@ impl V5World {
                 }
             }
 
+            Ok((oi.energy - gap_out - pred_out).max(0.0) + u_gain + gap_in + pred_in)
+        };
+        let sense = |i: usize| {
+            let oi = &self.organisms[i];
+            let p1 = self.pass1[i];
             // 4) 3-level SO(2)/SO(4)-invariant body-frame chemical & food vision -> 36-input brain
             let vision = if vis.enabled {
                 self.field.sample_vision(
@@ -1239,10 +1257,36 @@ impl V5World {
                 grav_perp as f32,
             ];
 
-            let raw_out = if self.variant == V5ModelVariant::ChemistryOnly {
+            inputs
+        };
+        let batch = if device.is_some() && self.variant != V5ModelVariant::ChemistryOnly {
+            let sensors: Vec<_> = (0..n_live).map(sense).collect();
+            flife_neural::cellular::dense::<_, V5_RAW_OUT_LEN>(
+                device,
+                &sensors,
+                self.shape.hidden,
+                flife_neural::cellular::Activation::Tanh,
+                |i| {
+                    let o = &self.organisms[i];
+                    (o.id.get(), &o.genome.weights_f16)
+                },
+            )?
+        } else {
+            None
+        };
+        for i in 0..n_live {
+            let oi = &self.organisms[i];
+            let p1 = self.pass1[i];
+            let age_s = oi.age_ticks as f64 * dt_s;
+            let bc = f64::from(p1.bond_cnt);
+            let inv_b = if p1.bond_cnt > 0 { 1.0 / bc } else { 0.0 };
+            let start_e = settle(i, &mut tick_ledger, &mut pending_energy_deposits)?;
+            let raw_out = if let Some(y) = &batch {
+                y[i]
+            } else if self.variant == V5ModelVariant::ChemistryOnly {
                 [0.0_f32; V5_RAW_OUT_LEN]
             } else {
-                eval_v5_brain(&inputs, &oi.genome.weights_f16, self.shape)
+                eval_v5_brain(&sense(i), &oi.genome.weights_f16, self.shape)
             };
 
             // Decode 16 linear outputs
@@ -1289,7 +1333,6 @@ impl V5World {
             );
 
             // 5) Open single-spend EnergyBudget (INV-05)
-            let start_e = (oi.energy - gap_out - pred_out).max(0.0) + u_gain + gap_in + pred_in;
             let mut budget = EnergyBudget::new(start_e)?;
 
             // 5A) Honest basal + senescence + hunter/armor + neural maintenance (NO 8.3x moss discount!)

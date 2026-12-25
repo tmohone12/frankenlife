@@ -291,10 +291,41 @@ fn create_directory(path: &Path) -> Result<(), CoreError> {
     fs::create_dir_all(path).map_err(|error| storage("create directory", path, &error))
 }
 
+/// Flush directory entries after publishing files. Windows requires a
+/// directory handle with write access for `FlushFileBuffers`.
+///
+/// # Errors
+/// Returns the original filesystem error if opening or flushing fails.
+pub fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let directory = File::open(path)?;
+    directory.sync_all()
+}
+
 fn flush_directory(path: &Path) -> Result<(), CoreError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| storage("flush directory", path, &error))
+    sync_directory(path).map_err(|error| storage("flush directory", path, &error))
+}
+
+/// Reopen an existing file without truncating it. Windows requires write
+/// access even when the only operation after verification is a flush.
+///
+/// # Errors
+/// Returns the filesystem error if the requested access is unavailable.
+pub fn open_for_verification(path: &Path, flush: bool) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .write(cfg!(windows) && flush)
+        .open(path)
 }
 
 /// Create `path` with `bytes`, recording it in `temporaries` as soon as it
@@ -1492,7 +1523,7 @@ impl ChunkStore {
                         temporaries.push(temporary.clone());
                         // Flushing the shared file covers a donor that
                         // published without flushing.
-                        let file = File::open(&temporary)
+                        let file = open_for_verification(&temporary, flushes)
                             .map_err(|error| storage("open linked chunk", &temporary, &error))?;
                         Some(file)
                     } else {

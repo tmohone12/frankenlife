@@ -59,6 +59,13 @@ fn suite(lock: &str) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The checkpoint and command paths exceed the MSVC default main stack
+    // with debug assertions. Reserve address space, committing pages on use.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=flife=/STACK:8388608");
+    }
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let root = Path::new(&manifest).join("../..");
 

@@ -2,10 +2,9 @@
 //! whole frame path runs as a window's does: typed input through the
 //! controls, intents to the session thread and its statuses back, epochs
 //! through the pacer, the camera, picks, the overlay and its colour key,
-//! and FrankenManim's Metal 3D route, here rendering to its RGBA8 surface
-//! and reading it back. Only AppKit's event delivery and the drawable's
-//! presentation are not run. Headless Metal: without a Metal device the
-//! tests return early.
+//! and FrankenManim's 3D route. Windows uses the CPU raster and tight RGBA8
+//! conversion. Tests of Metal-specific behaviour require a Metal device.
+//! Native event delivery and window presentation are outside this suite.
 
 #![allow(
     clippy::expect_used,
@@ -172,7 +171,7 @@ fn an_offscreen_studio_draws_its_views_frame() {
 
 #[test]
 fn a_studio_preparing_on_more_threads_draws_the_same_frame() {
-    if !MetalRenderer::is_available() {
+    if !cfg!(windows) && !MetalRenderer::is_available() {
         println!("no Metal device: skipped");
         return;
     }
@@ -187,11 +186,14 @@ fn a_studio_preparing_on_more_threads_draws_the_same_frame() {
         frame
     });
     assert!(frames[0] == frames[1], "the threads change no frame");
+    let (pixels, tail) = frames[0].as_chunks::<4>();
+    assert!(tail.is_empty());
+    assert!(pixels.iter().filter(|p| **p != pixels[0]).count() > 1_000);
 }
 
 #[test]
 fn posted_input_drives_an_offscreen_studio_as_a_windows_does() {
-    if !MetalRenderer::is_available() {
+    if !cfg!(windows) && !MetalRenderer::is_available() {
         println!("no Metal device: skipped");
         return;
     }

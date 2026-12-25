@@ -296,7 +296,8 @@ fn fl043_cinema_1080p_and_4k_export_admission_accounts_buffers_and_refuses_tight
     let epoch_delta = (e_on.reserved_bytes() - e_off.reserved_bytes()) * REPLAY_SLOTS as u64;
     let view_delta = (v_on.reserved_bytes_for(&vp_4k) - v_off.reserved_bytes_for(&vp_4k))
         + (v_on.frame_bytes() - v_off.frame_bytes())
-        + 2 * (v_on.preparation_limit() - v_off.preparation_limit());
+        + (if cfg!(windows) { 1 } else { 2 })
+            * (v_on.preparation_limit() - v_off.preparation_limit());
     assert!(epoch_delta > 0);
     assert!(view_delta > 0);
     assert_eq!(a_on.render - a_off.render, epoch_delta + view_delta);
@@ -1588,12 +1589,24 @@ fn simulation_time_export_preserves_selection_of_newly_introduced_organism() {
         "SimulationTime frame 1 must draw the selection ring around the newly introduced organism"
     );
     let live = export_cinema(&config, &with_select_text, &live_opts, &out_live_with);
-    if !MetalRenderer::is_available() {
+    if cfg!(windows)
+        && let Some(gpu) = flife_backend_metal::cellular_device("auto").expect("auto")
+    {
+        let api = if gpu.api() == "dx12" {
+            "DirectX 12"
+        } else {
+            "Vulkan"
+        };
+        assert!(sim_with.renderer.contains(api));
+        assert!(sim_with.tone_mapping.contains(&format!("{api} compute")));
+    } else if !MetalRenderer::is_available() {
         assert!(sim_with.renderer.contains("CPU"));
         assert!(sim_with.tone_mapping.contains("rgba16f_to_rgba8"));
-        assert!(matches!(live, Err(CoreError::MissingCapability { .. })));
-        assert!(!out_live_with.exists());
-        return;
+        if !cfg!(windows) {
+            assert!(matches!(live, Err(CoreError::MissingCapability { .. })));
+            assert!(!out_live_with.exists());
+            return;
+        }
     }
     let live_with = live.expect("live with");
     assert_eq!(sim_with.renderer, live_with.renderer);

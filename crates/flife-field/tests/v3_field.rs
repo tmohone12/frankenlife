@@ -30,6 +30,27 @@ fn limits() -> BufferLimits {
 }
 
 #[test]
+fn v3_emission_cannot_round_a_partial_payment_up_to_a_whole_field_increment() {
+    let grid = FieldGrid::new(16, 16, 16.0, 16.0).expect("grid");
+    let mut field = V3FieldState::zeroed(grid, &limits()).expect("field");
+    field.energy_mut().fill(1.0);
+    let mut direction = [0.0; V3_MOMENT_COUNT];
+    direction[0] = 1.0;
+    let unit = f64::from(f32::EPSILON);
+    // Four equal shares across both seams. Each payment buys 0.75, then 1.75
+    // representable steps per corner. Only whole steps can be credited.
+    for (offered, expected) in [(3.0, 0.0), (7.0, 4.0)] {
+        let credited = field.deposit_conserved_cic([0.0, 0.0], offered * unit, &direction);
+        assert_eq!(credited, expected * unit);
+        assert_eq!(field.conserved_energy_total(), 256.0 + credited);
+        assert_eq!(
+            field.moment(0).iter().copied().sum::<f32>(),
+            credited as f32
+        );
+    }
+}
+
+#[test]
 fn v3_02_four_octave_morphogens_separate_scales_with_zero_conserved_leakage() {
     let grid = FieldGrid::new(64, 64, 64.0, 64.0).expect("grid");
     let mut pair = V3FieldPair::zeroed(grid, &limits()).expect("pair");

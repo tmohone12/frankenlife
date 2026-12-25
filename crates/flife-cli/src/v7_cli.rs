@@ -211,7 +211,7 @@ pub struct V7TournamentReport {
     pub sampled_per_cohort: usize,
     /// Neutral arena ticks simulated.
     pub arena_ticks: u64,
-    /// Backend used (`metal` or `cpu`).
+    /// Backend used (`metal`, `vulkan`, `dx12` or `cpu`).
     pub backend: String,
     /// Final headcount of early ancestors.
     pub early_final_pop: usize,
@@ -1388,7 +1388,7 @@ pub fn score_v7_checkpoint(ckpt: &Path) -> Result<V7EmergenceScorecard, CoreErro
     ))
 }
 
-/// Run `field-ecology-v7` on Apple Silicon Metal 3.0 (`metal`, default) or Reference CPU (`cpu`).
+/// Run V7 on Apple Metal, Windows GPU controllers, or the CPU reference.
 ///
 /// # Errors
 /// Returns [`CoreError`] on load, Metal execution, or I/O failure.
@@ -1409,11 +1409,12 @@ where
     let start_tick = cpu_world.tick().get();
     let t0 = Instant::now();
 
-    if opts.backend == "cpu" && opts.render_dir.is_some() {
+    if opts.backend != "metal"
+        && !(cfg!(windows) && matches!(opts.backend.as_str(), "vulkan" | "gpu" | "dx12"))
+        && opts.render_dir.is_some()
+    {
         return Err(CoreError::MissingCapability {
-            capability:
-                "V7 periodic PNG preview rendering (`--render-dir`) requires `--backend metal`"
-                    .into(),
+            capability: "V7 PNG previews require Metal or a Windows GPU".into(),
         });
     }
     if let Some(ref sdir) = opts.snapshot_dir {
@@ -1429,18 +1430,45 @@ where
         })?;
     }
 
-    if opts.backend == "cpu" {
+    if matches!(opts.backend.as_str(), "cpu" | "vulkan" | "gpu" | "dx12") {
+        let mut device = flife_backend_metal::cellular_device(&opts.backend)?;
+        #[cfg(windows)]
+        let mut pictures = opts
+            .render_dir
+            .as_ref()
+            .map(|_| crate::pictures::Pictures::open(&opts.backend))
+            .transpose()?;
         let mut total_births = 0_u64;
         let mut total_som = 0_u64;
         let mut total_deaths = 0_u64;
         let mut total_refused = 0_u64;
 
         for step_idx in 1..=opts.ticks {
-            let sum = cpu_world.step()?;
+            let sum = cpu_world.step_with(&mut device)?;
             total_births += sum.births;
             total_som += sum.somatic_births;
             total_deaths += sum.deaths;
             total_refused += sum.refused_births;
+
+            #[cfg(windows)]
+            if let (Some(renderer), Some(dir)) = (&mut pictures, &opts.render_dir)
+                && opts.render_every > 0
+                && step_idx.is_multiple_of(opts.render_every)
+            {
+                let f = &cpu_world.field;
+                let rgba = renderer.v7(
+                    &cpu_world,
+                    [opts.render_size; 2],
+                    [f.ww as f32 * 0.5, f.wh as f32 * 0.5],
+                    1.0,
+                    opts.render_style,
+                    opts.color_mode,
+                    opts.show_barriers,
+                    opts.exposure,
+                )?;
+                let path = dir.join(format!("preview_{:08}.png", cpu_world.tick().get()));
+                write_rgba8_png(&path, opts.render_size, opts.render_size, &rgba)?;
+            }
 
             if opts.report_every > 0 && step_idx % opts.report_every == 0 {
                 let cells = render_cells_from_world(&cpu_world);
@@ -1484,8 +1512,11 @@ where
         );
         let wall = t0.elapsed().as_secs_f64();
         return Ok(V7RunSummary {
-            backend: "cpu".into(),
-            device: "cpu-reference".into(),
+            backend: device.as_ref().map_or("cpu", |d| d.api()).to_owned(),
+            device: device
+                .as_ref()
+                .map_or("cpu-reference", |d| d.device())
+                .into(),
             start_tick,
             end_tick: cpu_world.tick().get(),
             wall_seconds: wall,
@@ -1785,10 +1816,11 @@ pub fn run_v7_tournament(
     let planes_init = arena.field.planes.clone();
     arena.replace_state(Tick::ZERO, next_id, planes_init, arena_orgs)?;
 
-    let (final_cells, refused_births) = if backend == "cpu" {
+    let (final_cells, refused_births) = if matches!(backend, "cpu" | "vulkan" | "gpu" | "dx12") {
+        let mut device = flife_backend_metal::cellular_device(backend)?;
         let mut refused = 0_u64;
         for _ in 0..arena_ticks {
-            let s = arena.step()?;
+            let s = arena.step_with(&mut device)?;
             refused += s.refused_births;
         }
         (render_cells_from_world(&arena), refused)
@@ -1866,7 +1898,7 @@ pub fn run_v7_tournament(
     })
 }
 
-/// Render one Checkpoint v10 (`.flv7`) directly on Apple Silicon Metal 3.0 to PNG (`INV-09` pure).
+/// Render one Checkpoint v10 (`.flv7`) to PNG on Vulkan or Metal (`INV-09` pure).
 ///
 /// # Errors
 /// Returns [`CoreError`] on load, Metal render, or PNG write failure.
@@ -1888,7 +1920,15 @@ pub fn render_v7_ckpt_png(
 ) -> Result<(u64, usize), CoreError> {
     let world = V7World::load_checkpoint_file(ckpt)?;
     let cfg = world.validated().config();
+    let [cx, cy] = center.unwrap_or([
+        0.5 * (cfg.world.width as f32),
+        0.5 * (cfg.world.height as f32),
+    ]);
+    #[cfg(windows)]
+    let mut gpu = crate::pictures::V7Frames::new(world)?;
+    #[cfg(not(windows))]
     let m_orgs = to_metal_orgs(world.organisms());
+    #[cfg(not(windows))]
     let mut gpu = V7MetalWorld::new(
         world.validated().clone(),
         world.tick().get(),
@@ -1897,10 +1937,6 @@ pub fn render_v7_ckpt_png(
         &world.field.barrier,
         &m_orgs,
     )?;
-    let [cx, cy] = center.unwrap_or([
-        0.5 * (cfg.world.width as f32),
-        0.5 * (cfg.world.height as f32),
-    ]);
     let rgba = gpu.render_frame_rgba8(
         width,
         height,
@@ -1916,7 +1952,7 @@ pub fn render_v7_ckpt_png(
     Ok((gpu.tick(), gpu.population()))
 }
 
-/// Step a Checkpoint v10 directly on Apple Silicon Metal 3.0 and stream GPU-rendered `RGBA8`
+/// Step a Checkpoint v10 and stream GPU-rendered `RGBA8`
 /// frames directly to an `ffmpeg` MP4 pipe (and/or optional PNG directory) with zero intermediate
 /// disk bloat (`INV-09` pure).
 ///
@@ -1959,7 +1995,11 @@ pub fn batch_render_v7_video(
     let cfg = world.validated().config();
     let extent = [cfg.world.width, cfg.world.height];
     let default_center = [0.5 * extent[0], 0.5 * extent[1]];
+    #[cfg(windows)]
+    let mut gpu = crate::pictures::V7Frames::new(world)?;
+    #[cfg(not(windows))]
     let m_orgs = to_metal_orgs(world.organisms());
+    #[cfg(not(windows))]
     let mut gpu = V7MetalWorld::new(
         world.validated().clone(),
         world.tick().get(),

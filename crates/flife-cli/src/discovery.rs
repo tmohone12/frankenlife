@@ -775,8 +775,7 @@ pub(crate) fn publish(
     let path = dir.join(name);
     fs::rename(&partial, &path).map_err(|error| storage("publish file", &path, &error))?;
     if durability == StoreDurability::PowerLoss {
-        File::open(dir)
-            .and_then(|directory| directory.sync_all())
+        flife_store::sync_directory(dir)
             .map_err(|error| storage("flush directory", dir, &error))?;
     }
     Ok(())

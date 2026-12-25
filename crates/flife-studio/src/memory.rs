@@ -14,6 +14,8 @@
 //!   bins and the textures it samples on the host and copies them to the
 //!   device, each charged at the view's [`WorldView::preparation_limit`]
 //!   plus its [`WorldView::texel_bytes`]. FrankenManim bounds neither.
+//!   Windows packs compact Vulkan instances in the host preparation
+//!   allowance. It has no Metal triangle tables. Charge texel copies below.
 //!   Since its `9b116eee` the route keeps the tables in device buffers
 //!   between frames, each up to a quarter larger than the largest table it
 //!   has held, and never shrinks them (`MetalRenderer::resident_table_bytes`).
@@ -70,7 +72,13 @@ use flife_render::Epoch;
 /// Pipelined (FL-034, `Studio::set_pipelined`), the last frame stays
 /// while the next is read back on the renderer's thread, so two are held
 /// at most (8): within it still.
-pub const DEVICE_BYTES_PER_PIXEL: u64 = 8 + 4 + 3 * 4;
+pub const DEVICE_BYTES_PER_PIXEL: u64 = if cfg!(windows) {
+    // Linear surface, blur intermediate, packed result, staging readback,
+    // returned RGBA frame and the minifb RGB window buffer.
+    8 + 8 + 4 + 4 + 4 + 4
+} else {
+    8 + 4 + 3 * 4
+};
 
 /// The edge of the tile the Metal route rasterizes, each with a status
 /// word.
@@ -204,7 +212,7 @@ fn observer_bytes_with(
         feed_bytes,
         reserved_bytes,
         frame_bytes,
-        total([preparation_limit, texel_bytes]).saturating_mul(2),
+        total([preparation_limit, texel_bytes]).saturating_mul(if cfg!(windows) { 1 } else { 2 }),
         width
             .saturating_mul(height)
             .saturating_mul(DEVICE_BYTES_PER_PIXEL),
@@ -348,6 +356,8 @@ pub fn observer_bytes_at(
 /// path without a batched budget.
 const fn uses_batched_controllers(controllers: ControllerChoice) -> bool {
     match controllers {
+        #[cfg(windows)]
+        ControllerChoice::Vulkan | ControllerChoice::Gpu | ControllerChoice::Dx12 => true,
         ControllerChoice::Cpu => false,
         ControllerChoice::Auto | ControllerChoice::Torch | ControllerChoice::Metal => true,
     }

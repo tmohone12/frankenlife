@@ -1,5 +1,15 @@
 # flife-studio contract
 
+**Windows.** The main thread owns a minifb window and translates Win32 input into the shared
+controls. The Windows Vulkan or DirectX 12 renderer consumes the ordered FrankenManim draw list on a separate
+device queue, runs bloom and sRGB conversion, and reads back RGBA8 for presentation. The CPU
+renderer remains available via `--controllers cpu`. Timeline and Cinema replay prefer hardware on
+Windows. Frame metrics count readback bytes and omit Metal submissions and device timing.
+Rasterization and blending differences can affect pixels. GPU controller dispatch on the
+simulation worker is independent of presentation. V8 host sessions publish positions, identities, lineage, energy and
+summed field energy. Inspection and genome requests go back to the worker by stable identity.
+The Metal presenter and its platform-specific tests below apply to Apple hosts.
+
 **Purpose.** FL-018 (`flife-jdf`) covers FrankenLife's safe native input host and first interactive Studio
 (plan §13.1, §13.6). FL-019 (`flife-g90`) adds live switching between its colour mappings, raw views and density
 rendering (§13.4), the configured bloom on glowing frames (§2.3), the shown mapping's colour key in the overlay
@@ -494,7 +504,7 @@ directory, with its pending commands and its checkpoint chain.
   the schedule again from its end. M is `lineage`, `energy`, `generation`, `motion` or
   `topology` (or a registered name such as `founder-lineage-v1`); the default is the configuration's
   `[presentation] color_mapping`. C is
-  `cpu`, `torch`, `metal` or `auto` (the default), as for `flife run`: `auto` takes the Metal controllers at W ≤ 16, and
+  `cpu`, `torch`, `metal`, `vulkan` (Windows V1/V2) or `auto` (the default), as for `flife run`. `auto` takes the Metal controllers at W ≤ 16, and
   otherwise `torch` at W ≤ 64 on Apple silicon and W ≤ 4 elsewhere, or, on Apple silicon, for a world of at least
   25,000 organisms. The Studio's default W is one per core up to 16, so on a Mac every world's controllers run on
   Metal by default; on Linux with more than 4 workers every world's controllers run on the reference. Before the

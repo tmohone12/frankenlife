@@ -649,7 +649,7 @@ pub fn init_v5_checkpoint(
 /// Options for [`run_v5_world`].
 #[derive(Debug, Clone)]
 pub struct V5RunOptions {
-    /// `"metal"` (default GPU-resident) or `"cpu"` (reference scalar oracle).
+    /// Apple Metal, Windows Vulkan controllers, or the CPU reference.
     pub backend: String,
     /// Number of ticks to advance.
     pub ticks: u64,
@@ -703,12 +703,13 @@ pub fn run_v5_world(
 
     let mut frame_idx = 0_usize;
     let use_metal = match opts.backend.as_str() {
-        "metal" | "gpu" => true,
-        "cpu" | "reference" => false,
+        "metal" => true,
+        "gpu" => !cfg!(windows),
+        "cpu" | "vulkan" | "dx12" | "reference" => false,
         other => {
             return Err(CoreError::InvalidConfig(vec![ConfigIssue {
                 path: "--backend".to_owned(),
-                problem: format!("expected metal or cpu, got `{other}`"),
+                problem: format!("expected metal, gpu, dx12, vulkan or cpu, got `{other}`"),
             }]));
         }
     };
@@ -851,7 +852,7 @@ pub fn run_v5_world(
             distinct_lineages: s.distinct_lineages,
         })
     } else {
-        // Reference scalar CPU oracle path
+        let mut gpu = flife_backend_metal::cellular_device(&opts.backend)?;
         if opts.render_every > 0 && (opts.epoch_dir.is_some() || opts.render_dir.is_some()) {
             let ep = V5RenderEpoch::from_world(&cpu_world, &opts.color_mode);
             emit_v5_frame(&ep, opts, frame_idx)?;
@@ -869,7 +870,7 @@ pub fn run_v5_world(
         let mut t0 = Instant::now();
 
         for step_idx in 1..=opts.ticks {
-            let m = cpu_world.step()?;
+            let m = cpu_world.step_with(&mut gpu)?;
             win_births += m.births;
             win_som += m.somatic_births;
             win_deaths += m.deaths;

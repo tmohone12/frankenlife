@@ -1363,6 +1363,8 @@ pub(crate) fn resolve_source_run(
 /// What a replay reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replayed {
+    /// Windows renderer API, when a graphics adapter produced the frames.
+    pub windows_gpu: Option<&'static str>,
     /// Frames drawn.
     pub frames: u64,
     /// The committed tick it closed on.
@@ -1412,7 +1414,7 @@ pub fn replay(
         target_resolution: None,
         extra_render_bytes: 0,
         camera: None,
-        cpu_raster_threads: None,
+        cpu_raster_threads: cfg!(windows).then_some(cpu_workers.unwrap_or(NonZeroUsize::MIN)),
         simulation_frames: None,
     };
     let (replayed, _admitted, ()) =
@@ -1509,13 +1511,19 @@ pub(crate) fn replay_with<S>(
         validated.initial_style,
         background,
     )?;
+    #[cfg(windows)]
+    let raster = crate::windows::Renderer::open()?;
+    #[cfg(windows)]
+    let windows_gpu = raster.as_ref().map(crate::windows::Renderer::api);
+    #[cfg(not(windows))]
+    let windows_gpu = None;
     let peak_observers = replay_observer_bytes(
         &standalone,
         &view,
         validated.size,
         records,
         options.target_resolution,
-        options.cpu_raster_threads,
+        options.cpu_raster_threads.filter(|_| windows_gpu.is_none()),
     )?;
     let admitted = world.admit_memory(
         false,
@@ -1524,6 +1532,12 @@ pub(crate) fn replay_with<S>(
     )?;
     drop(standalone);
     let mut renderer = match options.cpu_raster_threads {
+        #[cfg(windows)]
+        Some(threads) => match raster {
+            Some(gpu) => ReplayRenderer::Windows(Box::new(gpu)),
+            None => ReplayRenderer::Cpu(threads),
+        },
+        #[cfg(not(windows))]
         Some(threads) => ReplayRenderer::Cpu(threads),
         None => ReplayRenderer::Metal(Box::new(MetalRenderer::new().map_err(|error| {
             CoreError::MissingCapability {
@@ -1862,6 +1876,7 @@ pub(crate) fn replay_with<S>(
     }
     Ok((
         Replayed {
+            windows_gpu,
             frames,
             tick: world.tick(),
             digest: reached,
@@ -1872,9 +1887,11 @@ pub(crate) fn replay_with<S>(
     ))
 }
 
-/// Recorded live frames must use the Studio's Metal rasterizer. A simulation
-/// sample may use FrankenManim's offline CPU route on a host without Metal.
+/// Windows replay shares the live renderer when available.
+/// Replaying across renderers does not promise pixel identity.
 enum ReplayRenderer {
+    #[cfg(windows)]
+    Windows(Box<crate::windows::Renderer>),
     Metal(Box<MetalRenderer>),
     Cpu(NonZeroUsize),
 }
@@ -1883,6 +1900,8 @@ impl ReplayRenderer {
     fn draw(&mut self, view: &WorldView, index: u64) -> Result<FrameBuffer, CoreError> {
         let job = view.job()?;
         match self {
+            #[cfg(windows)]
+            Self::Windows(gpu) => gpu.draw(view.camera(), &view.draws()?, job.bloom()),
             Self::Metal(renderer) => renderer
                 .render_three_d_rgba8(&job)
                 .map(|(pixels, _)| pixels)

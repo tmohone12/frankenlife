@@ -750,13 +750,14 @@ fn write_cinema(
     let mut color_mappings: Vec<String> = Vec::new();
     let mut field_mappings: Vec<String> = Vec::new();
 
-    let cpu_raster_threads =
-        if sample_every_ticks.is_some() && !fmn_render::metal::MetalRenderer::is_available() {
-            // Keep the independent frame raster within the requested worker count.
-            Some(options.cpu_workers.unwrap_or(NonZeroUsize::MIN))
-        } else {
-            None
-        };
+    let cpu_raster_threads = if cfg!(windows)
+        || (sample_every_ticks.is_some() && !fmn_render::metal::MetalRenderer::is_available())
+    {
+        // Keep the independent frame raster within the requested worker count.
+        Some(options.cpu_workers.unwrap_or(NonZeroUsize::MIN))
+    } else {
+        None
+    };
     let replay_cfg = ReplayConfig {
         cpu_raster_threads,
         cpu_workers: options.cpu_workers,
@@ -905,13 +906,21 @@ fn write_cinema(
         seconds_per_tick,
         digest: replayed.digest,
         commands: replayed.commands,
-        renderer: if cpu_raster_threads.is_some() {
+        renderer: if replayed.windows_gpu == Some("dx12") {
+            "FrankenManim draw list via DirectX 12"
+        } else if replayed.windows_gpu.is_some() {
+            "FrankenManim draw list via Vulkan"
+        } else if cpu_raster_threads.is_some() {
             "fmn-render CPU ThreeDJob::render"
         } else {
             "fmn-render Metal render_three_d_rgba8"
         }
         .to_owned(),
-        tone_mapping: if cpu_raster_threads.is_some() {
+        tone_mapping: if replayed.windows_gpu == Some("dx12") {
+            "linear Rgba16F to sRGB RGBA8 (DirectX 12 compute)"
+        } else if replayed.windows_gpu.is_some() {
+            "linear Rgba16F to sRGB RGBA8 (Vulkan compute)"
+        } else if cpu_raster_threads.is_some() {
             "linear Rgba16F to sRGB RGBA8 (fmn-frame rgba16f_to_rgba8)"
         } else {
             "linear Rgba16F, clamped and sRGB-encoded to RGBA8 on the device \

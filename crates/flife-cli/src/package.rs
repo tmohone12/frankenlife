@@ -340,8 +340,7 @@ pub fn write_package(
     text.push('\n');
     write_new(&dir.join(PACKAGE_FILE), text.as_bytes(), durability)?;
     if durability == StoreDurability::PowerLoss {
-        File::open(dir)
-            .and_then(|directory| directory.sync_all())
+        flife_store::sync_directory(dir)
             .map_err(|error| storage("flush package directory", dir, &error))?;
     }
     Ok(package)

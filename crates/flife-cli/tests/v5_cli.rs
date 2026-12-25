@@ -158,7 +158,7 @@ fn v5_cli_init_run_stats_render_edge_zoom_and_numeric_batch_sort() {
     // Run Metal GPU from the exact same Checkpoint v7 (ensuring initial_tick & next_org_id wiring
     // works identically when resuming from a non-zero checkpoint too!).
     let metal_opts = V5RunOptions {
-        backend: "metal".to_owned(),
+        backend: if cfg!(windows) { "gpu" } else { "metal" }.to_owned(),
         ticks: 4,
         every: 4,
         out_ckpt: Some(ckpt_metal.clone()),
@@ -170,6 +170,8 @@ fn v5_cli_init_run_stats_render_edge_zoom_and_numeric_batch_sort() {
         run_v5_world(&ckpt0, &V5InitOverrides::default(), &metal_opts, |_| {}).expect("metal run");
     assert_eq!(metal_final.tick, 4);
     assert_eq!(metal_final.population, cpu_final.population);
+    #[cfg(windows)]
+    assert!(std::fs::read(&ckpt_cpu).expect("CPU") == std::fs::read(&ckpt_metal).expect("GPU"));
     let e_cpu = cpu_final.field_energy + cpu_final.organism_energy;
     let e_metal = metal_final.field_energy + metal_final.organism_energy;
     let rel_e = (e_cpu - e_metal).abs() / e_cpu.max(1.0);

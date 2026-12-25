@@ -470,11 +470,20 @@ impl V3World {
     ///
     /// # Errors
     /// [`CoreError`] on any invariant violation (`INV-01`..`INV-05`) or overflow.
+    pub fn step(&mut self) -> Result<V3TickReport, CoreError> {
+        self.step_with(&mut None)
+    }
+
+    /// Advance with the session's optional batch controller.
     #[expect(
         clippy::too_many_lines,
         reason = "the ordered v3 tick state machine reads clearest as one sequential pipeline"
     )]
-    pub fn step(&mut self) -> Result<V3TickReport, CoreError> {
+    pub fn step_with(
+        &mut self,
+        device: &mut flife_neural::cellular::Device,
+    ) -> Result<V3TickReport, CoreError> {
+        use flife_neural::cellular::{Activation, Genes, Row, Shape};
         let cfg = self.config.config();
         let chem = &cfg.chemistry;
         let costs = &cfg.costs;
@@ -600,14 +609,58 @@ impl V3World {
 
             let due = !org.held_valid
                 || ((next_tick.get() % u64::from(eval_interval)) as u32 == org.phase);
+            observations.push(obs);
+            evaluated_flags.push(due);
+        }
+        let mut batch = Vec::new();
+        if let Some(gpu) = device
+            && self.variant != V3ModelVariant::ChemistryOnly
+        {
+            let rows: Vec<_> = self
+                .organisms
+                .iter()
+                .zip(&observations)
+                .zip(&evaluated_flags)
+                .filter(|(_, due)| **due)
+                .map(|((org, obs), _)| Row {
+                    id: org.id.get(),
+                    weights: Genes::Half(&org.genome.weights_f16),
+                    inputs: &obs.inputs,
+                })
+                .collect();
+            batch.resize(rows.len(), [0.0; V3_RAW_OUTPUT_LEN]);
+            let shape = Shape {
+                inputs: self.shape.input,
+                hidden: self.shape.hidden,
+                outputs: V3_RAW_OUTPUT_LEN,
+                recurrent: 0,
+                skip: self.shape.skip_output,
+                activation: Activation::V3,
+            };
+            gpu.begin_tick();
+            if !gpu.evaluate(shape, &rows, batch.as_flattened_mut(), &mut [])? {
+                batch.clear();
+            }
+        }
+        let mut results = batch.into_iter();
+        for ((org, obs), &due) in self
+            .organisms
+            .iter()
+            .zip(&observations)
+            .zip(&evaluated_flags)
+        {
             let (raw, rec_next) = if due {
-                let raw_out = match self.variant {
-                    V3ModelVariant::ChemistryOnly => [0.0_f32; V3_RAW_OUTPUT_LEN],
-                    _ => evaluate_skip_recurrent_f16(
-                        self.shape,
-                        &org.genome.weights_f16,
-                        &obs.inputs,
-                    )?,
+                let raw_out = if let Some(raw) = results.next() {
+                    raw
+                } else {
+                    match self.variant {
+                        V3ModelVariant::ChemistryOnly => [0.0_f32; V3_RAW_OUTPUT_LEN],
+                        _ => evaluate_skip_recurrent_f16(
+                            self.shape,
+                            &org.genome.weights_f16,
+                            &obs.inputs,
+                        )?,
+                    }
                 };
                 let mut h_next = if self.v3.control.recurrent_enabled {
                     org.recurrent_state
@@ -636,9 +689,7 @@ impl V3World {
             let sat = local_r / (local_r + chem.uptake_half_saturation_density);
             let req = chem.uptake_capacity_per_second * dt * actions.uptake_throttle * sat;
 
-            observations.push(obs);
             decoded_actions.push(actions);
-            evaluated_flags.push(due);
             next_held_raws.push(raw);
             next_rec_states.push(rec_next);
             self.requests_scratch.push(req);

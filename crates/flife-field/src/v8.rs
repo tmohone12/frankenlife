@@ -279,25 +279,46 @@ impl V8Medium {
     pub fn step(&self, from: &[f32], to: &mut [f32], lights: &[[f32; 4]]) -> FieldFlows {
         let (w, h) = (self.width, self.height);
         let mut flows = FieldFlows::default();
+        let cells = from.as_chunks::<CHANNELS>().0;
+        // Keep source order within each channel: each deposit changes the
+        // saturation seen by the next one. Reuse the buckets across rows.
+        let mut row: [Vec<[f32; 3]>; CHANNELS] = std::array::from_fn(|_| Vec::new());
         for y in 0..h {
+            if !self.uniform {
+                row.iter_mut().for_each(Vec::clear);
+                for &[sx, sy, inverse_r2, channel] in lights {
+                    let dy = nearest(y as f32 + 0.5 - sy, h as f32);
+                    let dy2 = dy * dy;
+                    // dx² is nonnegative. A row outside the kernel's exact
+                    // q < 8 support cannot contribute, even across the seam.
+                    if dy2 * inverse_r2 < 8.0
+                        && let Some(bucket) = row.get_mut(channel as usize)
+                    {
+                        bucket.push([sx, dy2, inverse_r2]);
+                    }
+                }
+            }
             let (up, down) = ((y + h - 1) % h, (y + 1) % h);
             for x in 0..w {
                 let (left, right) = ((x + w - 1) % w, (x + 1) % w);
-                let at = |x: usize, y: usize| (y * w + x) * CHANNELS;
-                let here = at(x, y);
+                let at = |x: usize, y: usize| &cells[y * w + x];
+                let here = (y * w + x) * CHANNELS;
+                let center = at(x, y);
                 let near = [at(left, y), at(right, y), at(x, up), at(x, down)];
                 let far = [at(left, up), at(right, up), at(left, down), at(right, down)];
                 let out = &mut to[here..here + CHANNELS];
-                for (c, out) in out.iter_mut().enumerate() {
-                    let v = from[here + c];
-                    let sides = from[near[0] + c]
-                        + from[near[1] + c]
-                        + from[near[2] + c]
-                        + from[near[3] + c];
-                    let corners =
-                        from[far[0] + c] + from[far[1] + c] + from[far[2] + c] + from[far[3] + c];
+                // Independent lanes vectorize together. Keep the F64 ledger
+                // and all saturating deposits in their original order below.
+                let mut moved = [0.0; CHANNELS];
+                for (c, result) in moved.iter_mut().enumerate() {
+                    let v = center[c];
+                    let sides = near[0][c] + near[1][c] + near[2][c] + near[3][c];
+                    let corners = far[0][c] + far[1][c] + far[2][c] + far[3][c];
                     let laplacian = (4.0 * sides + corners - 20.0 * v) * 0.166_666_67;
-                    let moved = v + self.diffusion[c] * laplacian;
+                    *result = v + self.diffusion[c] * laplacian;
+                }
+                for (c, out) in out.iter_mut().enumerate() {
+                    let moved = moved[c];
                     let kept = moved * self.keep[c];
                     let kept = if kept < TINY_DENSITY { 0.0 } else { kept };
                     flows.decayed += f64::from(moved) - f64::from(kept);
@@ -307,11 +328,10 @@ impl V8Medium {
                             lit += self.amplitude * (1.0 - lit * self.inverse_saturation).max(0.0);
                         }
                     } else {
-                        for light in lights.iter().filter(|light| light[3] as usize == c) {
-                            let dx = nearest(x as f32 + 0.5 - light[0], w as f32);
-                            let dy = nearest(y as f32 + 0.5 - light[1], h as f32);
+                        for &[sx, dy2, inverse_r2] in &row[c] {
+                            let dx = nearest(x as f32 + 0.5 - sx, w as f32);
                             // `(1 - q/8)^8` follows `e^-q` and ends at `q = 8`.
-                            let q = (dx * dx + dy * dy) * light[2];
+                            let q = (dx * dx + dy2) * inverse_r2;
                             if q < 8.0 {
                                 let mut glow = 1.0 - q * 0.125;
                                 glow *= glow;
@@ -368,6 +388,57 @@ pub fn v8_table(config: &ValidatedConfig) -> Result<&V8Config, CoreError> {
             operation: "read [v8]",
             detail: format!("`{}` has no [v8] table", config.config().model),
         })
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn patch_light_matches_direct_ordered_deposits_across_both_seams() {
+        let config =
+            ValidatedConfig::from_toml(include_str!("../../../presets/organs-lamps-v8.toml"))
+                .expect("lamp preset");
+        let mut medium = V8Medium::new(&config).expect("medium");
+        medium.width = 11;
+        medium.height = 7;
+        medium.amplitude = 0.75;
+        medium.inverse_saturation = 0.5;
+        let lights = [
+            [0.5_f32, 0.5, 2.0, 31.0], // q == 8 exactly two rows away
+            [10.75, 6.75, 0.25, 0.0],
+            [10.25, 6.0, 0.75, 31.0],
+            [1.0, 0.75, 1.25, 31.0],
+        ];
+        let blank = vec![0.0; medium.cells() * CHANNELS];
+        let mut actual = blank.clone();
+        let flows = medium.step(&blank, &mut actual, &lights);
+        let mut total = 0.0;
+        for (i, &value) in actual.iter().enumerate() {
+            let x = (i / CHANNELS % 11) as f32 + 0.5;
+            let y = (i / CHANNELS / 11) as f32 + 0.5;
+            let mut expected = 0.0_f32;
+            for [sx, sy, scale, channel] in lights {
+                if channel as usize != i % CHANNELS {
+                    continue;
+                }
+                let dx = (x - sx).abs().min(11.0 - (x - sx).abs());
+                let dy = (y - sy).abs().min(7.0 - (y - sy).abs());
+                let t = (1.0 - (dx * dx + dy * dy) * scale / 8.0).max(0.0);
+                let fourth = (t * t) * (t * t);
+                expected += 0.75 * (fourth * fourth) * (1.0 - expected / 2.0);
+            }
+            assert_eq!(value.to_bits(), expected.to_bits(), "component {i}");
+            total += f64::from(expected);
+        }
+        assert_eq!(
+            flows,
+            FieldFlows {
+                light: total,
+                decayed: 0.0
+            }
+        );
+    }
 }
 
 #[cfg(test)]

@@ -357,11 +357,19 @@ impl V6World {
     ///
     /// # Errors
     /// Returns [`CoreError`] on tick overflow or RNG failure.
+    pub fn step(&mut self) -> Result<V6TickSummary, CoreError> {
+        self.step_with(&mut None)
+    }
+
+    /// Advance with the session's optional batch controller.
     #[expect(
         clippy::too_many_lines,
         reason = "5-phase tick reads clearest in exact physical execution order matching Metal MSL"
     )]
-    pub fn step(&mut self) -> Result<V6TickSummary, CoreError> {
+    pub fn step_with(
+        &mut self,
+        device: &mut flife_neural::cellular::Device,
+    ) -> Result<V6TickSummary, CoreError> {
         let cfg = self.validated.config().clone();
         let v6 = self.v6.clone();
         let dt = f64::from(cfg.world.tick_numerator) / f64::from(cfg.world.tick_denominator);
@@ -441,6 +449,7 @@ impl V6World {
         // ── Phase 1: Neighbor Sensing + Multi-Scale Vision + 40->H->28 Inference ──
         let mut actions = Vec::with_capacity(n_org);
         let mut vision_samples = Vec::with_capacity(n_org);
+        let mut sensors = Vec::with_capacity(n_org);
         let mut contacts_total = vec![0_u16; n_org];
         let mut contacts_kin = vec![0_u16; n_org];
         let mut h_next_buf = vec![[0.0_f32; V6_REC_LEN]; n_org];
@@ -563,10 +572,33 @@ impl V6World {
             inputs[38] = (rot_lat(vis.l2_chem_grad[0], vis.l2_chem_grad[1]) * 8.0).tanh();
             inputs[39] = (rot_fwd(vis.l2_dens_grad[0], vis.l2_dens_grad[1]) * 4.0).tanh();
 
-            let raw = if chem_only {
+            sensors.push(inputs);
+            vision_samples.push(vis);
+            h_next_buf[i] = h_nb;
+        }
+        let batch = if chem_only {
+            None
+        } else {
+            flife_neural::cellular::dense::<_, V6_RAW_OUT_LEN>(
+                device,
+                &sensors,
+                self.shape.hidden,
+                flife_neural::cellular::Activation::Clamped,
+                |i| {
+                    let o = &self.organisms[i];
+                    (o.id.get(), &o.genome.weights_f16)
+                },
+            )?
+        };
+        for (i, inputs) in sensors.iter().enumerate() {
+            let oi = &self.organisms[i];
+            let h_nb = h_next_buf[i];
+            let raw = if let Some(y) = &batch {
+                y[i]
+            } else if chem_only {
                 [0.0_f32; V6_RAW_OUT_LEN]
             } else {
-                eval_v6_controller_f16(&inputs, &oi.genome.weights_f16, self.shape)
+                eval_v6_controller_f16(inputs, &oi.genome.weights_f16, self.shape)
             };
             let act = decode_v6_action(&raw, oi.genome.base_radius_gene);
 
@@ -578,7 +610,6 @@ impl V6World {
             h_next_buf[i] = hn;
             c_eff_next[i] = expressed_chem_v6(oi.genome.base_chem, hn, alpha_epi);
             actions.push(act);
-            vision_samples.push(vis);
         }
 
         // Commit updated h & c_eff for Phase 2–4

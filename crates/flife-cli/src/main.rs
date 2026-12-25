@@ -304,7 +304,7 @@ enum Command {
         /// result depends on it.
         #[arg(long, value_parser = parse_workers)]
         cpu_workers: Option<NonZeroUsize>,
-        /// Where due controllers are evaluated: `metal`, `cpu` (the
+        /// Evaluate due controllers with `gpu`, `dx12` or `vulkan` on Windows, `metal`, `cpu` (the
         /// reference), `torch` (FrankenTorch's CPU kernel on the world's
         /// workers), or `auto` for Metal where this host has it and the
         /// world uses at most 16 CPU workers, else `torch` at most 64 on
@@ -386,7 +386,7 @@ enum Command {
         /// depends on it.
         #[arg(long, value_parser = parse_workers)]
         cpu_workers: Option<NonZeroUsize>,
-        /// Where due controllers are evaluated: `metal`, `cpu`, `torch` or
+        /// Evaluate controllers with `gpu`, `dx12` or `vulkan` on Windows, `metal`, `cpu`, `torch` or
         /// `auto`.
         /// No result depends on it.
         #[arg(long, default_value = "auto")]
@@ -428,7 +428,7 @@ enum Command {
         /// depends on it.
         #[arg(long, value_parser = parse_workers)]
         cpu_workers: Option<NonZeroUsize>,
-        /// Where due controllers are evaluated: `metal`, `cpu`, `torch` or
+        /// Evaluate controllers with `gpu`, `dx12` or `vulkan` on Windows, `metal`, `cpu`, `torch` or
         /// `auto`. No result depends on it.
         #[arg(long, default_value = "auto")]
         controllers: ControllerChoice,
@@ -535,7 +535,7 @@ enum Command {
         /// No scientific result depends on this choice.
         #[arg(long, value_parser = parse_workers)]
         cpu_workers: Option<NonZeroUsize>,
-        /// Where due controllers are evaluated: `metal`, `cpu`, `torch` or
+        /// Evaluate controllers with `gpu`, `dx12` or `vulkan` on Windows, `metal`, `cpu`, `torch` or
         /// `auto`.
         /// No result depends on it.
         #[arg(long, default_value = "auto")]
@@ -820,7 +820,7 @@ enum Command {
         /// Threads for the world: a count or `auto`.
         #[arg(long, default_value = "auto", value_parser = parse_workers)]
         cpu_workers: NonZeroUsize,
-        /// Where due controllers are evaluated: `metal`, `cpu`, `torch`, or
+        /// Evaluate controllers with `gpu`, `dx12` or `vulkan` on Windows, `metal`, `cpu`, `torch`, or
         /// `auto` (Metal at most 16 CPU workers, else `torch` at most 64 on
         /// Apple silicon (4 elsewhere) or, there, from 25,000 organisms). No
         /// result depends on it.
@@ -923,6 +923,9 @@ enum Command {
     },
 }
 
+const CELLULAR_BACKEND: &str = if cfg!(windows) { "gpu" } else { "metal" };
+const EARLY_BACKEND: &str = if cfg!(windows) { "gpu" } else { "cpu" };
+
 #[derive(Debug, Subcommand)]
 enum V8Action {
     /// Advance a preset or a checkpoint, printing NDJSON counts, and keep pictures, a film or a
@@ -942,9 +945,8 @@ enum V8Action {
         /// Replaces one value of the preset; repeatable.
         #[arg(long = "set", value_name = "SECTION.KEY=VALUE")]
         set: Vec<String>,
-        /// `metal`, or `cpu` for the bit-identical reference, which also measures the energy
-        /// residual and draws nothing.
-        #[arg(long, default_value = "metal", value_parser = ["metal", "cpu"])]
+        /// Windows GPU controllers, Apple Metal, or the CPU reference.
+        #[arg(long, default_value = CELLULAR_BACKEND, value_parser = ["metal", "cpu","gpu","vulkan","dx12"])]
         backend: String,
         /// Ticks between frames; 0 for only the last.
         #[arg(long, default_value_t = 0)]
@@ -1047,11 +1049,11 @@ enum V3Action {
         #[arg(long = "ab", value_name = "KEY=VALUE")]
         ab: Vec<String>,
     },
-    /// Run `field-ecology-v3` on the Reference CPU or Apple Silicon Metal engine.
+    /// Run V3 with the CPU reference, Windows GPU controllers or Apple Metal.
     Run {
         input: PathBuf,
-        /// Execution backend: `cpu` (reference) or `metal` (Apple Silicon GPU-resident).
-        #[arg(long, default_value = "cpu")]
+        /// Use `gpu`, `vulkan` or `dx12` on Windows, `cpu` or `metal`.
+        #[arg(long, default_value = EARLY_BACKEND)]
         backend: String,
         #[arg(long, default_value_t = 200)]
         ticks: u64,
@@ -1196,11 +1198,11 @@ enum V4Action {
         #[arg(long = "ab", value_name = "KEY=VALUE")]
         ab: Vec<String>,
     },
-    /// Run `field-ecology-v4` on the Reference CPU or Apple Silicon Metal engine.
+    /// Run V4 with the CPU reference, Windows GPU controllers or Apple Metal.
     Run {
         input: PathBuf,
-        /// Execution backend: `cpu` (reference) or `metal` (Apple Silicon GPU-resident).
-        #[arg(long, default_value = "cpu")]
+        /// Use `gpu`, `vulkan` or `dx12` on Windows, `cpu` or `metal`.
+        #[arg(long, default_value = EARLY_BACKEND)]
         backend: String,
         #[arg(long, default_value_t = 200)]
         ticks: u64,
@@ -1345,10 +1347,10 @@ enum V5Action {
         #[arg(long = "ab", value_name = "KEY=VALUE")]
         ab: Vec<String>,
     },
-    /// Run `field-ecology-v5` on Apple Silicon Metal GPU (`metal`, default) or Reference CPU (`cpu`).
+    /// Run V5 with `gpu`, `vulkan` or `dx12` on Windows, `metal` or `cpu`.
     Run {
         input: PathBuf,
-        #[arg(long, default_value = "metal")]
+        #[arg(long, default_value = CELLULAR_BACKEND)]
         backend: String,
         #[arg(long, default_value_t = 1000)]
         ticks: u64,
@@ -1489,10 +1491,10 @@ enum V6Action {
         #[arg(long = "ab", value_name = "KEY=VALUE")]
         ab: Vec<String>,
     },
-    /// Run `field-ecology-v6` on Apple Silicon Metal 3.0 (`metal`, default) or Reference CPU (`cpu`).
+    /// Run V6 with `gpu`, `vulkan` or `dx12` on Windows, `metal` or `cpu`.
     Run {
         input: PathBuf,
-        #[arg(long, default_value = "metal")]
+        #[arg(long, default_value = CELLULAR_BACKEND)]
         backend: String,
         #[arg(long, default_value_t = 1000)]
         ticks: u64,
@@ -1627,10 +1629,10 @@ enum V7Action {
         #[arg(long = "ab", value_name = "KEY=VALUE")]
         ab: Vec<String>,
     },
-    /// Run `field-ecology-v7` on Apple Silicon Metal 3.0 (`metal`, default) or Reference CPU (`cpu`).
+    /// Run V7 with `gpu`, `vulkan` or `dx12` on Windows, `metal` or `cpu`.
     Run {
         input: PathBuf,
-        #[arg(long, default_value = "metal")]
+        #[arg(long, default_value = CELLULAR_BACKEND)]
         backend: String,
         #[arg(long, default_value_t = 5000)]
         ticks: u64,
@@ -1685,10 +1687,10 @@ enum V7Action {
         sample: usize,
         #[arg(long, default_value_t = 77777)]
         seed: u64,
-        #[arg(long, default_value = "metal")]
+        #[arg(long, default_value = CELLULAR_BACKEND)]
         backend: String,
     },
-    /// Render one Checkpoint v10 (`FLV7FILE`) directly on Apple Silicon Metal 3.0 to PNG (`INV-09`).
+    /// Render one Checkpoint v10 (`FLV7FILE`) via a Windows GPU or Apple Metal to PNG.
     RenderEpoch {
         input: PathBuf,
         #[arg(long)]
@@ -1712,7 +1714,7 @@ enum V7Action {
         #[arg(long)]
         no_barriers: bool,
     },
-    /// Step a Checkpoint v10 directly on Apple Silicon Metal 3.0 and stream GPU frames into an MP4 (and/or PNGs).
+    /// Step a Checkpoint v10 and stream GPU frames into an MP4 or PNGs.
     BatchRender {
         input: PathBuf,
         #[arg(long, default_value_t = 600)]
@@ -2407,8 +2409,8 @@ fn main() -> ExitCode {
 fn run_v3_action(action: V3Action) -> ExitCode {
     use flife_cli::v3_cli::{
         V3InitOverrides, batch_render_v3_epochs_with_camera, compare_v3_checkpoints,
-        init_v3_checkpoint, load_v3_epoch_or_ckpt, parse_center_xy, parse_v3_style, run_v3_cpu,
-        run_v3_cuda_worker, run_v3_metal, write_epoch_png,
+        init_v3_checkpoint, load_v3_epoch_or_ckpt, parse_center_xy, parse_v3_style,
+        run_v3_cuda_worker, run_v3_host, run_v3_metal, write_epoch_png,
     };
     use flife_manim::cellular::V3CameraStyle;
 
@@ -2510,7 +2512,8 @@ fn run_v3_action(action: V3Action) -> ExitCode {
                 ab_switches: ab,
             };
             let run_result = match backend.as_str() {
-                "cpu" => run_v3_cpu(
+                "cpu" | "gpu" | "vulkan" | "dx12" => run_v3_host(
+                    &backend,
                     &input,
                     &overrides,
                     ticks,
@@ -2537,7 +2540,9 @@ fn run_v3_action(action: V3Action) -> ExitCode {
                 other => {
                     return fail(
                         "usage",
-                        format!("unrecognized `--backend {other}`; expected `cpu` or `metal`"),
+                        format!(
+                            "unknown backend {other}, expected cpu, gpu, vulkan, dx12 or metal"
+                        ),
                     );
                 }
             };
@@ -2727,8 +2732,8 @@ fn run_v4_action(action: V4Action) -> ExitCode {
     use flife_cli::v3_cli::parse_center_xy;
     use flife_cli::v4_cli::{
         V4InitOverrides, batch_render_v4_epochs_with_camera, compare_v4_checkpoints,
-        init_v4_checkpoint, load_v4_epoch_or_ckpt_with_color, parse_v4_style, run_v4_cpu,
-        run_v4_cuda_worker, run_v4_metal, write_v4_epoch_png,
+        init_v4_checkpoint, load_v4_epoch_or_ckpt_with_color, parse_v4_style, run_v4_cuda_worker,
+        run_v4_host, run_v4_metal, write_v4_epoch_png,
     };
     use flife_manim::cellular::V3CameraStyle;
 
@@ -2829,7 +2834,8 @@ fn run_v4_action(action: V4Action) -> ExitCode {
                 ab_switches: ab,
             };
             let run_result = match backend.as_str() {
-                "cpu" => run_v4_cpu(
+                "cpu" | "gpu" | "vulkan" | "dx12" => run_v4_host(
+                    &backend,
                     &input,
                     &overrides,
                     ticks,
@@ -2856,7 +2862,9 @@ fn run_v4_action(action: V4Action) -> ExitCode {
                 other => {
                     return fail(
                         "usage",
-                        format!("unrecognized `--backend {other}`; expected `cpu` or `metal`"),
+                        format!(
+                            "unknown backend {other}, expected cpu, gpu, vulkan, dx12 or metal"
+                        ),
                     );
                 }
             };
@@ -4242,7 +4250,7 @@ fn run_v8_action(action: V8Action) -> ExitCode {
                 report_every: every,
                 seed,
                 set,
-                cpu: backend == "cpu",
+                cpu: backend != "metal",
                 frame_every,
                 pictures,
                 video,
@@ -4254,7 +4262,7 @@ fn run_v8_action(action: V8Action) -> ExitCode {
                 exposure,
                 checkpoint,
             };
-            flife_cli::v8_cli::run_v8(&input, &options, print).map(|_| ())
+            flife_cli::v8_cli::run_v8_with_backend(&input, &options, &backend, print).map(|_| ())
         }),
         V8Action::Search {
             input,
@@ -4402,6 +4410,21 @@ fn fail(kind: &str, detail: String) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cellular_runs_default_to_gpu_on_windows() {
+        for version in ["v3", "v4", "v5", "v6", "v7", "v8"] {
+            let matches = Cli::command()
+                .try_get_matches_from(["flife", version, "run", "preset.toml"])
+                .expect("valid run");
+            let run = matches
+                .subcommand_matches(version)
+                .and_then(|v| v.subcommand_matches("run"))
+                .expect("run command");
+            assert_eq!(run.get_one::<String>("backend").expect("backend"), "gpu");
+        }
+    }
 
     fn parse_overrides(argv: &[&str]) -> Vec<FeatureOverride> {
         let matches = Cli::command()

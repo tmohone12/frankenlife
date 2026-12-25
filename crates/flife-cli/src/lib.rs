@@ -99,6 +99,8 @@ pub mod metrics;
 pub mod observe;
 pub mod package;
 pub mod persist;
+#[cfg(windows)]
+mod pictures;
 pub mod render;
 pub mod run;
 pub mod trajectories;

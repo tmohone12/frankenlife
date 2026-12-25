@@ -132,7 +132,24 @@ fn the_preset_reaches_its_pinned_world_on_every_route_this_host_opens() {
     assert_eq!(memory.peak_bytes, memory.budget_bytes);
 
     let names: Vec<&str> = report.controllers.iter().map(|route| route.route).collect();
+    #[cfg(not(windows))]
     assert_eq!(names, ["cpu", "torch", "metal"]);
+    #[cfg(windows)]
+    {
+        assert_eq!(names, ["cpu", "torch", "metal", "vulkan", "dx12"]);
+        for api in ["vulkan", "dx12"] {
+            let gpu = route(&report.controllers, api);
+            if gpu.status != RouteStatus::Unavailable {
+                assert_eq!(gpu.status, RouteStatus::Verified, "{gpu:?}");
+                assert_eq!(gpu.digest.as_deref(), Some(PRESET_DIGEST));
+                let stats = gpu.controllers.as_ref().expect("GPU run");
+                assert!(stats.batched > 0);
+                assert_eq!(stats.batched + stats.deferred, 4096 * PROBE_TICKS);
+                assert_eq!(stats.reference_ticks, 0);
+                assert!(stats.failure.is_none());
+            }
+        }
+    }
     let cpu = route(&report.controllers, "cpu");
     assert_eq!(cpu.status, RouteStatus::Verified, "{cpu:?}");
     assert_eq!(cpu.tick, Some(PROBE_TICKS));
@@ -169,6 +186,12 @@ fn the_preset_reaches_its_pinned_world_on_every_route_this_host_opens() {
     let founders = usize::try_from(report.world.founders).expect("founders fit");
     let auto = ControllerChoice::auto_for(report.auto.cpu_workers, device, founders);
     let expected = match auto {
+        #[cfg(windows)]
+        ControllerChoice::Vulkan => "vulkan",
+        #[cfg(windows)]
+        ControllerChoice::Gpu => "gpu",
+        #[cfg(windows)]
+        ControllerChoice::Dx12 => "dx12",
         ControllerChoice::Metal => "metal",
         ControllerChoice::Torch => "torch",
         ControllerChoice::Cpu | ControllerChoice::Auto => "cpu",

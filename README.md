@@ -40,6 +40,98 @@ history and its animation are three views of the same committed state.
 
 ---
 
+## Windows
+
+Double-click **FrankenLife.cmd** in a built checkout. It opens the 4,096-founder reference world
+at 960 × 640 with lineage and energy colours. It selects a hardware GPU using Vulkan or DirectX 12.
+Discrete adapters rank ahead of integrated adapters, with Vulkan preferred within the same class.
+The launcher uses 11 simulation workers and 5 host frame-preparation threads.
+Space pauses or resumes, Right Arrow advances one
+tick while paused, the wheel zooms, dragging pans, and clicking selects an organism. Press T to
+track it, 0 to reset the camera, and Esc to close. The console carries the session's NDJSON records.
+The launcher accepts a preset path and Studio options in place of its defaults.
+
+For V1 and V2, pass `--controllers gpu` with custom arguments to use GPU controllers. Plain
+`--controllers auto` retains the V1/V2 CPU selection rules and uses hardware drawing when
+available. Studio V3–V8 automatically select a GPU for both and fall back to the CPU if
+no suitable device is found. Use `--controllers cpu` to force CPU simulation and rendering,
+or request a specific API with `--controllers vulkan` or `--controllers dx12`. The opening
+record names the controller backend and rasterizer separately. To choose a particular GPU on a
+multi-adapter PC, set `$env:FLIFE_GPU_ADAPTER = 'Radeon'` to a substring of its device name.
+Set it to an empty string to restore automatic selection. Software adapters are excluded.
+
+```powershell
+.\out\windows-gpu\flife.exe capabilities
+.\out\windows-gpu\flife.exe run presets\reference-small-world.toml --ticks 1200 --controllers gpu
+.\FrankenLife.cmd presets\morphogenesis-tissue-v2.toml --controllers dx12 --width 960 --height 640
+.\FrankenLife.cmd presets\reference-small-world.toml --controllers cpu --width 960 --height 640
+```
+
+The GPU evaluates each organism's own neural network. It keeps the weights between ticks
+and receives sensor rows and new genomes. The CPU continues to run field updates, action decoding,
+chemistry, motion, birth and death. For V1/V2 the first GPU batch is checked against the reference before
+use. Rounding-sensitive rows, unsupported network shapes and rows outside the cache budget run on
+the CPU at the same tick. On DirectX 12 and Vulkan devices without double precision, the GPU
+runs each dense layer and the host performs the original hidden activations. Extra transfers
+can make this route slower. Startup can cost more than it saves on short runs.
+
+`capabilities` checks the GPU against the CPU state digest. In a headless run's final record,
+`controllers.backend` names the device, `batched` counts accepted GPU evaluations and `deferred`
+counts CPU evaluations on the same route. Where timestamp queries are supported,
+`device_nanoseconds` measures the fused kernel or the portable route's final layer.
+Check `failure` and `reference_ticks` for backend errors and retries.
+
+To build from source, use the x64 MSVC Rust toolchain pinned in `rust-toolchain.toml`, MSVC C++
+build tools and the Windows SDK. With the locked dependencies cached, run this in PowerShell at the
+repository root. The output goes to `out\windows-gpu`. The launcher itself never installs or fetches anything.
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'rch_target_flife'
+cargo build --offline --locked --release -p flife-cli -p flife-studio --bin flife --bin flife-studio -Z unstable-options --artifact-dir out\windows-gpu -j 5
+.\FrankenLife.cmd
+```
+
+The simulation worker publishes complete states. The window reads the latest one, so a slow frame
+can miss a display update without skipping a simulation tick. The GPU draws FrankenManim's dots,
+mesh triangles and textures in order, applies any configured bloom, then converts linear colour to
+sRGB. Windows reads back four bytes per pixel for the minifb window. Offscreen runs, screenshots,
+timeline replay and Cinema use the same GPU renderer when available. Edge pixels and lighting
+can differ from the CPU image. Replay records the final scientific digest independently.
+
+For a headless run, use a new directory on a local volume that supports hard links. The first
+command saves the state after 8 ticks. The second restores it and advances to tick 12.
+
+```powershell
+.\out\windows-gpu\flife.exe run presets\reference-small-world.toml --ticks 8 --run-dir out\example-run
+.\out\windows-gpu\flife.exe resume out\example-run --until 12
+```
+
+The V3 through V8 `run` commands default to `--backend gpu` on Windows. Set `--backend vulkan`
+or `--backend dx12` to select a graphics API. Use `--backend cpu`
+for the reference. The GPU performs two ordered matrix passes per batch. The CPU applies each
+model's original activation between them, including V8's rounded recurrent memory. Only due
+controllers run. The cache streams excess batches and caps allocated buffers at 8 GiB
+on discrete GPUs or 512 MiB on integrated GPUs. Actual limits depend on the driver.
+Startup and transfers can outweigh the savings for small populations.
+
+V7 CLI previews, checkpoint PNGs and video frames use GPU compute on Windows. The Windows renderer
+uses grid barriers and a nearest-cell bevel. V8 pictures, video frames and searches use lineage
+colour and energy brightness. These mappings differ from Apple's analytical wall shading and
+V8 push-and-aim colours. Video encoding still uses an installed FFmpeg. Standalone V3–V6
+epoch PNG and batch exporters keep their existing CPU rasterizers. All six live Studio views use
+the GPU. In V8 Studio, F shows the summed energy field.
+For a small V8 session, use these explicit size and population overrides. The full lamp preset
+reserves over nine GiB for genomes alone.
+
+```powershell
+.\FrankenLife.cmd presets\neural-kimchi-v7.toml --controllers gpu --width 960 --height 640
+.\FrankenLife.cmd presets\organs-lamps-v8.toml --width 768 --height 768 --ab world.width=128.0 --ab world.height=128.0 --ab world.grid_width=128 --ab world.grid_height=128 --ab population.initial_count=4096 --ab population.maximum_count=8192
+```
+
+In V8, S saves the world, P saves a PNG, and W prints the selected genome. Files go to the
+project root unless you pass `--save-dir` with a directory. Pass a saved `.flv8` file to the
+launcher without overrides to continue that world.
+
 ## Honest status
 
 **The design is written down and has been through an independent mathematical, systems and integration audit
@@ -1106,6 +1198,7 @@ and `--export` (given `DIR/config.toml`) replays it from there.
 (`energy`, `composition`, `component-C` for C from 0 to 31, plus `trail-carrier` and `vascular-conductance` on v2).
 Every style renders the same world: nine styles of one 1,200-tick render all end at the same digest.
 
+`--controllers vulkan` selects the Windows GPU for V1/V2 (see [Windows](#windows)).
 `--controllers metal` evaluates the organisms' controllers on the Mac's GPU, `torch` on FrankenTorch's serial CPU
 population kernel on the world's own workers (FL-025, any host), and `cpu` keeps them on the CPU reference; `metal`
 refuses to run without a Metal device. `auto` (the default) takes Metal where the host has it and the world uses at

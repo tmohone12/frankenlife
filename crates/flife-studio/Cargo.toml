@@ -40,6 +40,12 @@ fmn-render = { workspace = true, features = ["metal"] }
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Only the Win32 window and input. FrankenManim renders the scene.
+minifb = { version = "0.28", default-features = false }
+# Same locked Vulkan implementation as the Windows controller backend.
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
 [dev-dependencies]
 # A resumed Studio's timeline pins its checkpoint (FL-023): the tests read
 # the store's pins and damage a manifest.

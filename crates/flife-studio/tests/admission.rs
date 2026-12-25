@@ -21,6 +21,7 @@ use flife_studio::memory::{
 use flife_studio::{ControllerChoice, Exact, REPLAY_SLOTS, TimelineRecord, peak_observer_bytes};
 
 const PRESET: &str = include_str!("../../../presets/reference-small-world.toml");
+const FRAME_COPIES: u64 = if cfg!(windows) { 1 } else { 2 };
 
 #[expect(
     clippy::expect_used,
@@ -76,7 +77,7 @@ fn the_studio_is_admitted_with_its_observers_and_the_backend_gets_the_rest() {
         observers - bare,
         (view.reserved_bytes() - reserved)
             + (view.frame_bytes() - frame)
-            + 2 * (view.preparation_limit() - preparation),
+            + FRAME_COPIES * (view.preparation_limit() - preparation),
         "the overlay is charged"
     );
     println!(
@@ -88,7 +89,7 @@ fn the_studio_is_admitted_with_its_observers_and_the_backend_gets_the_rest() {
         founding.reserved_bytes() * slots
             + view.reserved_bytes()
             + view.frame_bytes()
-            + 2 * (view.preparation_limit() + view.texel_bytes())
+            + FRAME_COPIES * (view.preparation_limit() + view.texel_bytes())
             + 3840 * 2160 * DEVICE_BYTES_PER_PIXEL
             + tiles * 4
     );
@@ -627,7 +628,7 @@ fn v2_visual_mappings_observer_bytes_account_honestly_and_drop_to_zero_when_disa
     let epoch_delta = slots * expected_slot_delta;
     let view_delta = (view_on.reserved_bytes() - view_off.reserved_bytes())
         + (view_on.frame_bytes() - view_off.frame_bytes())
-        + 2 * (view_on.preparation_limit() - view_off.preparation_limit());
+        + FRAME_COPIES * (view_on.preparation_limit() - view_off.preparation_limit());
     assert!(epoch_delta > 0, "v2 epoch slots must charge optional views");
     assert!(
         view_delta > 0,

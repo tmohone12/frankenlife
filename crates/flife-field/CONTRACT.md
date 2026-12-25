@@ -1,5 +1,11 @@
 # flife-field — contract
 
+V3 conserved deposits round the destination energy down to a representable F32 value and
+credit chemical moments from the actual increase. This corrects over-credit on small deposits.
+Expect V3 trajectories to differ from earlier builds that rounded those additions to nearest.
+V8 patch lighting filters lamps by row and channel while preserving the order of deposits,
+including where the field wraps around.
+
 **Purpose.**
 - FL-003 (`flife-82g`) covers the field representation of plan §4.2, §9.3 and §19.3. The field is 33 typed F32
   planes (energy plus 32 chemical moments) on a periodic grid, extended in `V2-15` (`FL-055`) to 34 typed F32 planes

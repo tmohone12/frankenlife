@@ -31,6 +31,9 @@ tempfile.workspace = true
 # applied to the base configuration's TOML before it is validated.
 toml.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
 [dev-dependencies]
 # `flife render --video`'s frames are compared with fmn-frame's conversion,
 # the one the Studio export's y4m is made by.

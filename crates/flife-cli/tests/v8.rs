@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use flife_cli::v8_cli::{V8Draw, V8RunOptions, V8SearchOptions, run_v8, search_v8};
+#[cfg(any(windows, target_os = "macos"))]
+use flife_cli::v8_cli::{V8Draw, V8SearchOptions, search_v8};
+use flife_cli::v8_cli::{V8RunOptions, run_v8};
 use flife_core::CoreError;
 use flife_engine::v8_world::V8State;
 
@@ -58,6 +60,50 @@ fn digest(path: &Path) -> String {
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_v8_pictures_preserve_the_cpu_checkpoint() {
+    use flife_cli::v8_cli::run_v8_with_backend;
+    let dir = tempfile::tempdir().expect("pictures");
+    let mut opts = small(12);
+    let reference = dir.path().join("reference.flv8");
+    let actual = dir.path().join("gpu.flv8");
+    opts.checkpoint = Some(reference.clone());
+    run_v8_with_backend(&preset(), &opts, "cpu", |_| {}).expect("CPU");
+    opts.pictures = Some(dir.path().to_path_buf());
+    opts.frame_every = 6;
+    opts.checkpoint = Some(actual.clone());
+    run_v8_with_backend(&preset(), &opts, "gpu", |_| {}).expect("GPU");
+    assert_eq!(digest(&actual), digest(&reference));
+    let a = std::fs::read(dir.path().join("t0000000.png")).expect("first");
+    let b = std::fs::read(dir.path().join("t0000012.png")).expect("last");
+    assert!(a.len() > 1000 && b.len() > 1000 && a != b);
+}
+
+#[test]
+fn cpu_patch_checkpoint_matches_an_uninterrupted_run() {
+    let dir = tempfile::tempdir().expect("checkpoint directory");
+    let first = dir.path().join("first.flv8");
+    let resumed = dir.path().join("resumed.flv8");
+    let whole = dir.path().join("whole.flv8");
+    let mut options = small(6);
+    options.cpu = true;
+    options
+        .set
+        .extend(["v8.light.mode=\"patches\"", "v8.light.source_count=44"].map(str::to_owned));
+    options.checkpoint = Some(first.clone());
+    run_v8(&preset(), &options, |_| {}).expect("found");
+    options.ticks = 14;
+    options.checkpoint = Some(whole.clone());
+    run_v8(&preset(), &options, |_| {}).expect("uninterrupted");
+    options.ticks = 8;
+    options.set.clear();
+    options.seed = None;
+    options.checkpoint = Some(resumed.clone());
+    run_v8(&first, &options, |_| {}).expect("resume");
+    assert_eq!(digest(&whole), digest(&resumed));
+}
+
+#[test]
 fn the_reference_backend_measures_the_energy_residual_and_draws_nothing() {
     let cpu = V8RunOptions {
         cpu: true,
@@ -94,7 +140,7 @@ fn a_misspelt_key_is_refused() {
     assert!(run_v8(&preset(), &options, |_| {}).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_search_repeats_by_draw_number_and_lights_a_patchy_world_evenly_too() {
     let out = scratch("search");
@@ -150,7 +196,7 @@ fn a_search_repeats_by_draw_number_and_lights_a_patchy_world_evenly_too() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn both_backends_pictures_and_a_resumed_checkpoint_reach_the_same_world() {
     let directory = scratch("same-world");

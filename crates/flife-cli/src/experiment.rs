@@ -2876,8 +2876,7 @@ impl Drop for RecordFile {
 
 /// Persist published directory entries before recording their success.
 fn sync_artifact_directory(directory: &Path) -> Result<(), CoreError> {
-    std::fs::File::open(directory)
-        .and_then(|dir| dir.sync_all())
+    flife_store::sync_directory(directory)
         .map_err(|error| RecordFile::storage_error(directory, "sync experiment artifacts", &error))
 }
 

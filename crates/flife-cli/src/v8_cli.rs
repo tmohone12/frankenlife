@@ -34,7 +34,7 @@ pub struct V8RunOptions {
     pub seed: Option<u64>,
     /// `section.key=value` replacements of a preset's values.
     pub set: Vec<String>,
-    /// Run the CPU reference instead of Metal.
+    /// Run the CPU reference instead of the platform GPU backend.
     pub cpu: bool,
     /// Ticks between frames, the first before any tick; 0 for only the last.
     pub frame_every: u64,
@@ -64,7 +64,7 @@ pub struct V8RunOptions {
 pub struct V8Report {
     /// [`V8_REPORT_SCHEMA`].
     pub schema: &'static str,
-    /// `metal` or `cpu`.
+    /// `metal`, `vulkan`, `dx12` or `cpu`.
     pub backend: &'static str,
     /// Committed ticks.
     pub tick: u64,
@@ -99,6 +99,7 @@ enum Engine {
     Metal(Box<V8MetalWorld>),
     Cpu {
         world: Box<V8World>,
+        device: flife_backend_metal::CellularDevice,
         counts: [u64; 4],
         worst: f64,
     },
@@ -112,6 +113,7 @@ impl Engine {
                 Self::Metal(Box::new(V8MetalWorld::from_state(config, &state)?))
             }
             (true, state) => Self::Cpu {
+                device: None,
                 world: Box::new(match state {
                     None => V8World::new(config)?,
                     Some(state) => V8World::from_state(config, state)?,
@@ -129,9 +131,10 @@ impl Engine {
                 world,
                 counts,
                 worst,
+                device,
             } => {
                 for _ in 0..ticks {
-                    let s = world.step()?;
+                    let s = world.step_with(device)?;
                     for (total, new) in counts
                         .iter_mut()
                         .zip([s.births, s.spawned, s.deaths, s.refused])
@@ -173,7 +176,13 @@ impl Engine {
                 world,
                 counts,
                 worst,
-            } => ("cpu", world.state().cells.clone(), *counts, Some(*worst)),
+                device,
+            } => (
+                device.as_ref().map_or("cpu", |d| d.api()),
+                world.state().cells.clone(),
+                *counts,
+                Some(*worst),
+            ),
         };
         let world = &self.config().config().world;
         let [width, height] = [world.grid_width as usize, world.grid_height as usize];
@@ -643,12 +652,36 @@ fn until_next(done: u64, every: u64, left: u64) -> u64 {
 pub fn run_v8(
     input: &Path,
     options: &V8RunOptions,
+    on_report: impl FnMut(&V8Report),
+) -> Result<V8Report, CoreError> {
+    run_v8_with_backend(
+        input,
+        options,
+        if options.cpu {
+            "cpu"
+        } else if cfg!(windows) {
+            "gpu"
+        } else {
+            "metal"
+        },
+        on_report,
+    )
+}
+
+/// Execute the V8 run on the selected platform.
+pub fn run_v8_with_backend(
+    input: &Path,
+    options: &V8RunOptions,
+    backend: &str,
     mut on_report: impl FnMut(&V8Report),
 ) -> Result<V8Report, CoreError> {
     let draws = options.pictures.is_some() || options.video.is_some();
-    if draws && options.cpu {
+    if draws
+        && backend != "metal"
+        && !(cfg!(windows) && matches!(backend, "vulkan" | "gpu" | "dx12"))
+    {
         return Err(CoreError::MissingCapability {
-            capability: "v8 pictures on the CPU reference; use the Metal backend".to_owned(),
+            capability: "v8 pictures on the CPU reference require a GPU backend".to_owned(),
         });
     }
     let (config, state) = load_v8(input, options.seed, &options.set)?;
@@ -664,7 +697,14 @@ pub fn run_v8(
         scale: (width as f32 / grid[0]).min(height as f32 / grid[1]) * options.zoom,
         exposure: options.exposure,
     };
-    let mut engine = Engine::new(config, state, options.cpu)?;
+    let mut engine = Engine::new(config, state, backend != "metal")?;
+    if let Engine::Cpu { device, .. } = &mut engine {
+        *device = flife_backend_metal::cellular_device(backend)?;
+    }
+    #[cfg(windows)]
+    let mut pictures = (draws && backend != "metal")
+        .then(|| crate::pictures::Pictures::open(backend))
+        .transpose()?;
     let mut film = options
         .video
         .as_deref()
@@ -674,18 +714,25 @@ pub fn run_v8(
     let mut done = 0;
     loop {
         let last = done == options.ticks;
-        if draws
-            && (last || (options.frame_every > 0 && done.is_multiple_of(options.frame_every)))
-            && let Engine::Metal(world) = &mut engine
+        if draws && (last || (options.frame_every > 0 && done.is_multiple_of(options.frame_every)))
         {
-            let rgba = world.render(&view)?;
+            let rgba = match &mut engine {
+                Engine::Metal(world) => world.render(&view)?,
+                #[cfg(windows)]
+                Engine::Cpu { world, .. } => pictures
+                    .as_mut()
+                    .ok_or_else(|| film_error("missing Windows GPU renderer"))?
+                    .v8(world, &view)?,
+                #[cfg(not(windows))]
+                Engine::Cpu { .. } => return Err(film_error("missing renderer")),
+            };
             if let Some(film) = &mut film {
                 film.frame(&rgba)?;
             }
             if let Some(directory) = &options.pictures {
                 let png =
                     fmn_codec::png::encode_rgba8(width, height, &rgba, CompressionLevel::Fast);
-                let path = directory.join(format!("t{:07}.png", world.tick()));
+                let path = directory.join(format!("t{:07}.png", engine.tick()));
                 crate::write_bytes_atomic(&path, "write a v8 picture", &png)?;
             }
         }

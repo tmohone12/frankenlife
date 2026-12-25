@@ -75,11 +75,11 @@ use flife_engine::v4_world::{V4_CHECKPOINT_MAGIC, V4World};
 use flife_engine::v5_world::{V5_FILE_MAGIC, V5World};
 use flife_engine::v6_world::{V6_FILE_MAGIC, V6World};
 use flife_engine::v7_world::{V7_FILE_MAGIC, V7World};
-use flife_engine::v8_world::V8State;
+use flife_engine::v8_world::{V8State, V8World};
 use flife_field::v5::{V5_BARRIER_PLANE, V5_ENERGY_PLANE, V5_FIRST_CHEM_PLANE};
 use flife_field::v6::{V6_PLANE_CHEM0, V6_PLANE_E_AMB, V6_PLANE_E_ORG};
 use flife_field::v7::{V7_PLANE_E_AMB, V7_PLANE_E_ORG, V7_PLANE_SCENT0};
-use flife_genome::v8::{INPUT_WEIGHTS, PUSH, RATE};
+use flife_genome::v8::{GENOME, INPUT_WEIGHTS, PUSH, RATE};
 use flife_manim::{
     BLOOM_SIGMA_POINTS, DOT_RADIUS_MIN_POINTS, HALO_ALPHA, HUD_PLATE_COLOR, HUD_PLATE_OPACITY,
     HUD_TEXT_POINTS, HudFont, Look, SPHERE_SHADING, Viewport, dot_radius_with, halo_factor,
@@ -89,10 +89,9 @@ use flife_render::v3_projection::v3_organism_rgb;
 use flife_render::v4_projection::v4_organism_rgb;
 use fmn_codec::CompressionLevel;
 use fmn_core::color::LinearRgba;
-use fmn_render::metal::{
-    InputEvent, LogicalPoint, MetalRenderer, NativePreviewRenderer, PixelDensity, PointerButton,
-    PresentationState,
-};
+use fmn_render::metal::{InputEvent, LogicalPoint, PointerButton, PresentationState};
+#[cfg(not(windows))]
+use fmn_render::metal::{MetalRenderer, NativePreviewRenderer, PixelDensity};
 use fmn_render::{
     BLOOM_SIGMA_MAX_PIXELS, Bloom, CloudDot, DotCloudDraw, SurfaceDraw, SurfaceMesh, SurfaceVertex,
     Texture, ThreeDDraw, ThreeDJob, ThreeDPreparationLimits, Tiling,
@@ -359,6 +358,8 @@ pub struct CellularSessionReport {
     pub model: String,
     /// Active simulation backend (`metal-v4`, `cpu-v4`, `metal-v3`, `cpu-v3`).
     pub backend: String,
+    /// Rasterizer used for this session.
+    pub renderer: &'static str,
     /// Hardware device description (e.g., `Apple M5 Ultra` or `cpu-reference`).
     pub device: String,
     /// World extent `[width, height]`.
@@ -371,7 +372,7 @@ pub struct CellularSessionReport {
     pub final_tick: u64,
     /// Live organism population on the last shown snapshot.
     pub final_population: usize,
-    /// Total presentation frames drawn through Metal.
+    /// Total presentation frames drawn.
     pub frames_drawn: u64,
     /// Non-black pixels on the last offscreen frame (`None` in window mode — zero readback!).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,6 +388,7 @@ enum CellularRecord<'a> {
         schema: &'static str,
         model: &'a str,
         backend: &'a str,
+        renderer: &'static str,
         device: &'a str,
         world: [f64; 2],
         grid: [u32; 2],
@@ -616,7 +618,7 @@ fn emit_json(quiet: bool, record: &impl Serialize) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LiveOrgRow {
     id: u64,
     lineage: u64,
@@ -661,6 +663,7 @@ struct GpuRgbaFrame {
     req: V7RenderRequest,
 }
 
+#[derive(Default)]
 struct CellularSnapshot {
     tick: u64,
     population: usize,
@@ -695,6 +698,11 @@ enum WeightDumpNotice {
     Error(String),
 }
 
+enum Pick {
+    Point([f64; 3]),
+    Displayed(Option<u64>),
+}
+
 struct SharedState {
     running: AtomicBool,
     stop: AtomicBool,
@@ -706,8 +714,8 @@ struct SharedState {
     v7_track_gen: AtomicU64,
     checkpoint_dir: PathBuf,
     v7_req: Mutex<V7RenderRequest>,
-    /// `(track_gen, [wx, wy, max_radius])` requested by UI primary click on V7Metal.
-    v7_inspect_pick: Mutex<Option<(u64, [f64; 3])>>,
+    /// A CPU pick carries the displayed identity, never a slot.
+    v7_inspect_pick: Mutex<Option<(u64, Pick)>>,
     /// `(track_gen, id, fallback_lineage)` active on V7Metal; generational CAS prevents worker/UI races.
     v7_inspect_track: Mutex<Option<(u64, u64, Option<u64>)>>,
     /// `(track_gen, seq, inspection)` published by worker to UI.
@@ -722,6 +730,9 @@ struct SharedState {
 }
 
 enum CellularEngine {
+    V8Cpu {
+        world: Box<V8World>,
+    },
     V8Metal {
         engine: Box<V8MetalWorld>,
         /// The inspected organism's slot, which it keeps for life.
@@ -1013,9 +1024,22 @@ fn inspect_by_id_in_rows(
 }
 
 impl CellularEngine {
+    #[cfg(test)]
     fn step_batch(&mut self, steps: u32) -> Result<u64, CoreError> {
+        self.step_on(steps, &mut None)
+    }
+    fn step_on(
+        &mut self,
+        steps: u32,
+        device: &mut flife_backend_metal::CellularDevice,
+    ) -> Result<u64, CoreError> {
         let n = u64::from(steps.max(1));
         match self {
+            Self::V8Cpu { world } => {
+                for _ in 0..n {
+                    world.step_with(device)?;
+                }
+            }
             Self::V8Metal { engine, .. } => engine.run(n)?,
             Self::V7Metal { engine, .. } => {
                 if n == 1 {
@@ -1026,7 +1050,7 @@ impl CellularEngine {
             }
             Self::V7Cpu { world } => {
                 for _ in 0..n {
-                    let _ = world.step()?;
+                    let _ = world.step_with(device)?;
                 }
             }
             Self::V6Metal { engine, .. } => {
@@ -1038,7 +1062,7 @@ impl CellularEngine {
             }
             Self::V6Cpu { world } => {
                 for _ in 0..n {
-                    let _ = world.step()?;
+                    let _ = world.step_with(device)?;
                 }
             }
             Self::V5Metal { engine, .. } => {
@@ -1050,7 +1074,7 @@ impl CellularEngine {
             }
             Self::V5Cpu { world } => {
                 for _ in 0..n {
-                    let _ = world.step()?;
+                    let _ = world.step_with(device)?;
                 }
             }
             Self::V4Metal { engine, .. } => {
@@ -1060,7 +1084,7 @@ impl CellularEngine {
             }
             Self::V4Cpu { world } => {
                 for _ in 0..n {
-                    let _ = world.step()?;
+                    let _ = world.step_with(device)?;
                 }
             }
             Self::V3Metal { engine, .. } => {
@@ -1070,7 +1094,7 @@ impl CellularEngine {
             }
             Self::V3Cpu { world } => {
                 for _ in 0..n {
-                    let _ = world.step()?;
+                    let _ = world.step_with(device)?;
                 }
             }
         }
@@ -1086,6 +1110,12 @@ impl CellularEngine {
             })?;
         }
         match self {
+            Self::V8Cpu { world } => {
+                let state = world.state();
+                let out = dir.join(format!("studio_v8_tick_{:08}.flv8", state.tick));
+                write_bytes_atomic(&out, "write a v8 checkpoint", &state.encode(world.config()))?;
+                Ok((state.tick, state.population(), out))
+            }
             Self::V8Metal { engine, .. } => {
                 let state = engine.state()?;
                 let out = dir.join(format!("studio_v8_tick_{:08}.flv8", state.tick));
@@ -1185,6 +1215,29 @@ impl CellularEngine {
 
     fn dump_weights_by_id(&self, id: u64) -> Result<Option<CellularWeightDump>, CoreError> {
         match self {
+            Self::V8Cpu { world } => {
+                let state = world.state();
+                Ok(state
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .find(|(_, cell)| cell.alive() && cell.id == id)
+                    .map(|(slot, cell)| {
+                        let (traits, weights) = state.genomes[slot * GENOME..(slot + 1) * GENOME]
+                            .split_at(INPUT_WEIGHTS);
+                        CellularWeightDump {
+                            tick: state.tick,
+                            id,
+                            lineage: cell.lineage,
+                            generation: 0,
+                            genome_traits: traits
+                                .iter()
+                                .map(|&bits| F16::from_bits(bits).to_f32())
+                                .collect(),
+                            weights_f16_bits: weights.to_vec(),
+                        }
+                    }))
+            }
             Self::V8Metal { engine, .. } => {
                 let slot = engine.cells()?.iter().position(|cell| cell.id == id);
                 let one = slot.map_or(Ok(None), |slot| engine.specimen(slot))?;
@@ -1407,6 +1460,43 @@ impl CellularEngine {
         id: u64,
         fallback_lineage: Option<u64>,
     ) -> Result<Option<CellularInspection>, CoreError> {
+        if let Self::V8Cpu { world } = self {
+            let state = world.state();
+            let living = || {
+                state
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cell)| cell.alive())
+            };
+            let selected = living().find(|(_, cell)| cell.id == id).or_else(|| {
+                let lineage = fallback_lineage?;
+                living()
+                    .filter(|(_, cell)| cell.lineage == lineage)
+                    .max_by(|(_, a), (_, b)| a.energy.total_cmp(&b.energy).then(b.id.cmp(&a.id)))
+            });
+            let radius = flife_field::v8::v8_table(world.config())?
+                .visual
+                .cell_radius;
+            return Ok(selected.map(|(slot, cell)| CellularInspection {
+                tick: state.tick,
+                id: cell.id,
+                lineage: cell.lineage,
+                generation: 0,
+                age_ticks: cell.age,
+                position: cell.pos.map(f64::from),
+                energy: f64::from(cell.energy),
+                radius,
+                contacts: 0,
+                kin_contacts: 0,
+                bite: 0.0,
+                share: 0.0,
+                handed_off: cell.id != id,
+                chemistry: Some(V8Chemistry::of(
+                    &state.genomes[slot * GENOME..(slot + 1) * GENOME],
+                )),
+            }));
+        }
         if let Self::V8Metal { engine, watched } = self {
             let one = watched.map_or(Ok(None), |slot| engine.specimen(slot))?;
             if let Some(one) = one.filter(|one| one.cell.id == id) {
@@ -1455,6 +1545,49 @@ impl CellularEngine {
 
     fn snapshot(&mut self, v7_req: V7RenderRequest) -> Result<CellularSnapshot, CoreError> {
         match self {
+            Self::V8Cpu { world } => {
+                let cfg = world.config().config();
+                let state = world.state();
+                let radius = flife_field::v8::v8_table(world.config())?
+                    .visual
+                    .cell_radius;
+                // Geometry, lineage and energy only. Genomes stay on the worker.
+                let orgs: Vec<_> = state
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.alive())
+                    .map(|cell| LiveOrgRow {
+                        id: cell.id,
+                        lineage: cell.lineage,
+                        age_ticks: cell.age,
+                        x: cell.pos[0],
+                        y: cell.pos[1],
+                        radius: radius as f32,
+                        energy: cell.energy,
+                        energy_norm: cell.energy
+                            / (cell.energy + cfg.population.initial_energy as f32),
+                        lineage_slot: (cell.lineage % 65_535) as u16,
+                        ..LiveOrgRow::default()
+                    })
+                    .collect();
+                let energy = state
+                    .field
+                    .as_chunks::<{ V8_CHANNELS as usize }>()
+                    .0
+                    .iter()
+                    .map(|channels| channels.iter().sum())
+                    .collect();
+                Ok(CellularSnapshot {
+                    tick: state.tick,
+                    population: orgs.len(),
+                    orgs,
+                    energy,
+                    gx: cfg.world.grid_width,
+                    gy: cfg.world.grid_height,
+                    cell_radius: radius,
+                    ..CellularSnapshot::default()
+                })
+            }
             Self::V8Metal { engine, .. } => {
                 // V8 lengths are grid cells, so the camera's world window is the view's.
                 let rgba = engine.render(&V8View {
@@ -2276,10 +2409,13 @@ fn build_engine(
                     .to_owned(),
         });
     }
-    let want_metal = !matches!(
-        options.controllers,
-        ControllerChoice::Cpu | ControllerChoice::Torch
-    );
+    let want_metal = match options.controllers {
+        #[cfg(windows)]
+        ControllerChoice::Vulkan | ControllerChoice::Gpu | ControllerChoice::Dx12 => false,
+        ControllerChoice::Auto => !cfg!(windows),
+        ControllerChoice::Metal => true,
+        ControllerChoice::Cpu | ControllerChoice::Torch => false,
+    };
 
     match kind {
         CellularKind::V8Config | CellularKind::V8Checkpoint => {
@@ -2288,8 +2424,8 @@ fn build_engine(
                     capability: format!("{what} for a v8 world"),
                 })
             };
-            if !want_metal {
-                return refuse("a live view on the CPU");
+            if options.controllers == ControllerChoice::Torch {
+                return refuse("FrankenTorch inference");
             }
             if options.color_override.is_some()
                 || options.field_layer_override.is_some()
@@ -2321,6 +2457,22 @@ fn build_engine(
                 v7_exposure: 1.0,
                 initial_color: CellularColorMode::Expressed,
             };
+            if !want_metal {
+                meta.backend = "cpu-v8".to_owned();
+                meta.device = "cpu-reference".to_owned();
+                meta.is_v7_metal = false;
+                meta.initial_color = CellularColorMode::Lineage;
+                let world = match state {
+                    None => V8World::new(config)?,
+                    Some(state) => V8World::from_state(config, state)?,
+                };
+                return Ok((
+                    CellularEngine::V8Cpu {
+                        world: Box::new(world),
+                    },
+                    meta,
+                ));
+            }
             let engine = match state {
                 None => V8MetalWorld::new(config)?,
                 Some(state) => V8MetalWorld::from_state(config, &state)?,
@@ -2957,6 +3109,7 @@ impl Drop for WorkerGuard {
 
 fn spawn_worker(
     mut engine: CellularEngine,
+    mut device: flife_backend_metal::CellularDevice,
     shared: Arc<SharedState>,
 ) -> Result<WorkerGuard, CoreError> {
     let initial = Arc::new(engine.snapshot(read_v7_req(&shared))?);
@@ -3014,8 +3167,15 @@ fn spawn_worker(
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take());
-                if let Some((pick_gen, [wx, wy, max_r])) = pending_pick {
-                    match engine.inspect_nearest_on_device(wx, wy, max_r) {
+                if let Some((pick_gen, request)) = pending_pick {
+                    let response = match request {
+                        Pick::Point([wx, wy, max_r]) => {
+                            engine.inspect_nearest_on_device(wx, wy, max_r)
+                        }
+                        Pick::Displayed(Some(id)) => engine.inspect_by_id_on_device(id, None),
+                        Pick::Displayed(None) => Ok(None),
+                    };
+                    match response {
                         Ok(picked) => {
                             inspect_seq = inspect_seq.wrapping_add(1);
                             if let Ok(mut tg) = shared.v7_inspect_track.lock() {
@@ -3053,7 +3213,7 @@ fn spawn_worker(
                 };
 
                 if steps_to_run > 0 {
-                    match engine.step_batch(steps_to_run) {
+                    match engine.step_on(steps_to_run, &mut device) {
                         Ok(done) => {
                             shared.committed_ticks.fetch_add(done, Ordering::Relaxed);
                         }
@@ -3390,8 +3550,12 @@ fn build_field_texture(
 }
 
 enum RenderTarget {
+    #[cfg(windows)]
+    Desktop(Box<crate::windows::Desktop>),
+    #[cfg(not(windows))]
     Window(Box<NativePreviewRenderer>),
     Offscreen {
+        #[cfg(not(windows))]
         renderer: Box<MetalRenderer>,
         drawable: [u32; 2],
         scale: f64,
@@ -3419,10 +3583,44 @@ pub fn run_cellular_studio(
             problem: format!("studio width and height must be positive, got {w}x{h}"),
         }]));
     }
-    let (engine, meta) = build_engine(path, kind, options)?;
+    let (engine, mut meta) = build_engine(path, kind, options)?;
+    #[cfg(windows)]
+    let mut raster = if options.controllers == ControllerChoice::Cpu {
+        None
+    } else {
+        crate::windows::Renderer::for_backend(match options.controllers {
+            ControllerChoice::Torch | ControllerChoice::Metal => "auto",
+            other => other.windows_api(),
+        })?
+    };
+    #[cfg(windows)]
+    let renderer_name = raster.as_ref().map_or("cpu", crate::windows::Renderer::api);
+    #[cfg(not(windows))]
+    let renderer_name = "metal";
+    let device = flife_backend_metal::cellular_device(match options.controllers {
+        #[cfg(windows)]
+        ControllerChoice::Vulkan | ControllerChoice::Gpu | ControllerChoice::Dx12 => {
+            options.controllers.windows_api()
+        }
+        ControllerChoice::Auto => "auto",
+        _ => "cpu",
+    })?;
+    if let Some(d) = &device {
+        meta.backend = meta.backend.replacen("cpu-", &format!("{}-", d.api()), 1);
+        meta.device = d.device().to_owned();
+    }
+    let v8_cpu = matches!(&engine, CellularEngine::V8Cpu { .. });
+    let worker_inspection = meta.is_v7_metal || v8_cpu;
 
     let logical_size = options.size.unwrap_or(meta.default_size);
     let mut target = match options.surface {
+        #[cfg(windows)]
+        Surface::Window => RenderTarget::Desktop(Box::new(crate::windows::Desktop::open(
+            &meta.title,
+            logical_size,
+            options.resizable,
+        )?)),
+        #[cfg(not(windows))]
         Surface::Window => {
             let mut preview =
                 NativePreviewRenderer::new(logical_size[0], logical_size[1], meta.title.clone())
@@ -3435,11 +3633,13 @@ pub fn run_cellular_studio(
             RenderTarget::Window(Box::new(preview))
         }
         Surface::Offscreen { scale } => {
+            #[cfg(not(windows))]
             let renderer = MetalRenderer::new().map_err(|err| CoreError::MissingCapability {
                 capability: format!("Metal 3D renderer unavailable: {err}"),
             })?;
             let s = scale.get();
             RenderTarget::Offscreen {
+                #[cfg(not(windows))]
                 renderer: Box::new(renderer),
                 drawable: [
                     logical_size[0].saturating_mul(s).max(64),
@@ -3451,6 +3651,16 @@ pub fn run_cellular_studio(
     };
 
     let (init_drawable, init_scale, mut logical_dims) = match &target {
+        #[cfg(windows)]
+        RenderTarget::Desktop(window) => {
+            let m = window.metrics();
+            (
+                [m.drawable_width, m.drawable_height],
+                1.0,
+                [m.logical_width, m.logical_height],
+            )
+        }
+        #[cfg(not(windows))]
         RenderTarget::Window(preview) => {
             if let Ok(m) = preview.surface_metrics() {
                 let s = if m.backing_scale.is_finite() && m.backing_scale > 0.0 {
@@ -3549,7 +3759,7 @@ pub fn run_cellular_studio(
         ckpt_notice: Mutex::new(None),
         worker_error: Mutex::new(None),
     });
-    let mut worker = spawn_worker(engine, Arc::clone(&shared))?;
+    let mut worker = spawn_worker(engine, device, Arc::clone(&shared))?;
 
     emit_json(
         options.quiet,
@@ -3557,6 +3767,7 @@ pub fn run_cellular_studio(
             schema: CELLULAR_STUDIO_SCHEMA,
             model: &meta.model,
             backend: &meta.backend,
+            renderer: renderer_name,
             device: &meta.device,
             world: meta.world,
             grid: meta.grid,
@@ -3588,6 +3799,7 @@ pub fn run_cellular_studio(
     let mut want_screenshot = false;
     let mut ui_track_gen: u64 = 0;
     let mut last_v7_inspect_seq: u64 = 0;
+    #[cfg(not(windows))]
     let mut screenshot_renderer: Option<MetalRenderer> = None;
 
     let started = Instant::now();
@@ -3697,6 +3909,9 @@ pub fn run_cellular_studio(
         // 1. Drain native input events
         events.clear();
         let state = match &mut target {
+            #[cfg(windows)]
+            RenderTarget::Desktop(window) => window.poll(&mut events),
+            #[cfg(not(windows))]
             RenderTarget::Window(preview) => {
                 preview
                     .poll_input(&mut events)
@@ -3759,15 +3974,28 @@ pub fn run_cellular_studio(
                                 let pick_radius = (16.0 * viewport.pixels_per_point()
                                     / viewport.scale().max(1e-6))
                                 .max(meta.cell_radius * 2.5);
-                                if meta.is_v7_metal {
+                                if worker_inspection {
+                                    let pick = if v8_cpu {
+                                        Pick::Displayed(last_snap.as_ref().and_then(|snap| {
+                                            inspect_nearest_in_rows(
+                                                snap.tick,
+                                                &snap.orgs,
+                                                world_pt[0],
+                                                world_pt[1],
+                                                pick_radius,
+                                                meta.world,
+                                                false,
+                                            )
+                                            .map(|cell| cell.id)
+                                        }))
+                                    } else {
+                                        Pick::Point([world_pt[0], world_pt[1], pick_radius])
+                                    };
                                     tracking = false;
                                     ui_track_gen =
                                         shared.v7_track_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     if let Ok(mut pg) = shared.v7_inspect_pick.lock() {
-                                        *pg = Some((
-                                            ui_track_gen,
-                                            [world_pt[0], world_pt[1], pick_radius],
-                                        ));
+                                        *pg = Some((ui_track_gen, pick));
                                     }
                                 } else if let Some(snap) = last_snap.as_ref() {
                                     let picked = inspect_nearest_in_rows(
@@ -3789,7 +4017,7 @@ pub fn run_cellular_studio(
                                 // Click in benthic sky/seabed void or pillarbox margin clears selection cleanly.
                                 tracking = false;
                                 selected_cell = None;
-                                if meta.is_v7_metal {
+                                if worker_inspection {
                                     ui_track_gen =
                                         shared.v7_track_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     if let Ok(mut pg) = shared.v7_inspect_pick.lock() {
@@ -3810,9 +4038,7 @@ pub fn run_cellular_studio(
                             dragging = true;
                             if tracking {
                                 tracking = false;
-                                if meta.is_v7_metal
-                                    && let Some(ref cell) = selected_cell
-                                {
+                                if worker_inspection && let Some(ref cell) = selected_cell {
                                     ui_track_gen =
                                         shared.v7_track_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                     if let Ok(mut tg) = shared.v7_inspect_track.lock() {
@@ -3882,9 +4108,7 @@ pub fn run_cellular_studio(
                     KEY_ZERO if !*repeat && !modifiers.command => {
                         if tracking {
                             tracking = false;
-                            if meta.is_v7_metal
-                                && let Some(ref cell) = selected_cell
-                            {
+                            if worker_inspection && let Some(ref cell) = selected_cell {
                                 ui_track_gen =
                                     shared.v7_track_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                 if let Ok(mut tg) = shared.v7_inspect_track.lock() {
@@ -3894,6 +4118,7 @@ pub fn run_cellular_studio(
                         }
                         viewport = viewport.refit();
                     }
+                    c if v8_cpu && KEY_DIGITS.contains(&c) => {}
                     c if !*repeat && !modifiers.command && c == KEY_DIGITS[0] => {
                         color_mode = CellularColorMode::Expressed;
                     }
@@ -3919,7 +4144,7 @@ pub fn run_cellular_studio(
                             };
                         }
                     }
-                    KEY_B if !*repeat && !modifiers.command => {
+                    KEY_B if !v8_cpu && !*repeat && !modifiers.command => {
                         show_barriers = !show_barriers;
                     }
                     KEY_S if !*repeat && !modifiers.command => {
@@ -3934,7 +4159,7 @@ pub fn run_cellular_studio(
                     KEY_T if !*repeat && !modifiers.command => {
                         if let Some(ref cell) = selected_cell {
                             tracking = !tracking;
-                            if meta.is_v7_metal {
+                            if worker_inspection {
                                 ui_track_gen =
                                     shared.v7_track_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                 if let Ok(mut tg) = shared.v7_inspect_track.lock() {
@@ -3978,7 +4203,7 @@ pub fn run_cellular_studio(
                             .steps_per_batch
                             .store(SPEED_STEPS[speed_idx], Ordering::Relaxed);
                     }
-                    KEY_C if !*repeat && !modifiers.command => {
+                    KEY_C if !v8_cpu && !*repeat && !modifiers.command => {
                         field_layer = field_layer.next(meta.is_v4);
                         if field_layer != CellularFieldLayer::BarriersOnly {
                             last_active_field = field_layer;
@@ -4010,7 +4235,7 @@ pub fn run_cellular_studio(
             last_snap = Some(Arc::clone(snap));
         }
 
-        if meta.is_v7_metal {
+        if worker_inspection {
             let v7_update = shared.v7_inspected.lock().ok().and_then(|g| g.clone());
             if let Some((res_gen, seq, maybe_cell)) = v7_update
                 && seq != last_v7_inspect_seq
@@ -4142,7 +4367,18 @@ pub fn run_cellular_studio(
                     track_tag,
                 )
             });
-            let hud_str = if meta.model_tag == "v8" {
+            let hud_str = if v8_cpu {
+                format!(
+                    "{run_label} ({speed_mult}x) | tick {} | pop {} | {disp_tps:.1} tps | {disp_fps:.0} fps | {:.1}x\n\
+                     {} [{}] | lineage and energy | F:field R:look\n\
+                     Click:inspect T:track W:genome H:hud P:png S:save Space . [/] 0 Esc{banner_suffix}{sel_line}",
+                    snap.tick,
+                    snap.population,
+                    viewport.zoom(),
+                    meta.model,
+                    meta.backend,
+                )
+            } else if meta.model_tag == "v8" {
                 format!(
                     "{} ({}x) | tick {} | pop {} | {:.1} tps | {:.0} fps | {:.1}x\n\
                      {} [{}] | nearest-organism discs, colour from push genes and aim\n\
@@ -4439,6 +4675,16 @@ pub fn run_cellular_studio(
             }
 
             match &mut target {
+                #[cfg(windows)]
+                RenderTarget::Desktop(window) => {
+                    let size = viewport.drawable();
+                    let frame = match &mut raster {
+                        Some(gpu) => gpu.draw(&camera, &draws, job.bloom())?,
+                        None => crate::windows::render(&job, size, prep_threads)?,
+                    };
+                    window.present(&frame, size)?;
+                }
+                #[cfg(not(windows))]
                 RenderTarget::Window(preview) => {
                     preview
                         .render_three_d(&job)
@@ -4447,7 +4693,17 @@ pub fn run_cellular_studio(
                             detail: err.to_string(),
                         })?;
                 }
-                RenderTarget::Offscreen { renderer, .. } => {
+                RenderTarget::Offscreen {
+                    #[cfg(not(windows))]
+                    renderer,
+                    ..
+                } => {
+                    #[cfg(windows)]
+                    let frame = match &mut raster {
+                        Some(gpu) => gpu.draw(&camera, &draws, job.bloom())?,
+                        None => crate::windows::render(&job, viewport.drawable(), prep_threads)?,
+                    };
+                    #[cfg(not(windows))]
                     let (frame, _report) = renderer.render_three_d_rgba8(&job).map_err(|err| {
                         CoreError::StateConflict {
                             operation: "render offscreen cellular studio frame",
@@ -4500,6 +4756,14 @@ pub fn run_cellular_studio(
                                 clean_job = clean_job.with_bloom(bloom);
                             }
                         }
+                        #[cfg(windows)]
+                        let frame = match &mut raster {
+                            Some(gpu) => {
+                                gpu.draw(&camera, &draws[..world_draw_count], clean_job.bloom())?
+                            }
+                            None => crate::windows::render(&clean_job, [sw, sh], prep_threads)?,
+                        };
+                        #[cfg(not(windows))]
                         let (frame, _) = match &mut target {
                             RenderTarget::Offscreen { renderer, .. } => renderer
                                 .render_three_d_rgba8(&clean_job)
@@ -4587,7 +4851,14 @@ pub fn run_cellular_studio(
             stat_window_frames = 0;
 
             if let Some(snap) = last_snap.as_ref() {
-                let (clock_color, clock_field, clock_look) = if meta.model_tag == "v8" {
+                let (clock_color, clock_field, clock_look) = if v8_cpu {
+                    let layer = if field_layer == CellularFieldLayer::Energy {
+                        "energy"
+                    } else {
+                        "none"
+                    };
+                    ("lineage", layer, look.name())
+                } else if meta.model_tag == "v8" {
                     ("push-and-aim", "none", "discs")
                 } else if let Some(gpu_f) = snap.gpu_frame.as_ref() {
                     (
@@ -4636,6 +4907,7 @@ pub fn run_cellular_studio(
 
     // Clean shutdown of worker and window (WorkerGuard also enforces join on any early `?` error return)
     worker.stop_and_join();
+    #[cfg(not(windows))]
     if let RenderTarget::Window(mut preview) = target {
         let _ = preview.close();
     }
@@ -4648,6 +4920,7 @@ pub fn run_cellular_studio(
         schema: CELLULAR_STUDIO_SCHEMA,
         model: meta.model,
         backend: meta.backend,
+        renderer: renderer_name,
         device: meta.device,
         world: meta.world,
         grid: meta.grid,
@@ -5200,6 +5473,71 @@ mod tests {
     }
 
     #[test]
+    fn cpu_v8_shows_and_inspects_the_committed_world() {
+        let preset =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../presets/organs-lamps-v8.toml");
+        let options = CellularStudioOptions {
+            controllers: ControllerChoice::Cpu,
+            ab_switches: [
+                "world.width=64.0",
+                "world.height=64.0",
+                "world.grid_width=64",
+                "world.grid_height=64",
+                "population.initial_count=128",
+                "population.maximum_count=256",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..CellularStudioOptions::default()
+        };
+        let (mut engine, meta) =
+            build_engine(&preset, CellularKind::V8Config, &options).expect("cpu v8");
+        assert_eq!(meta.backend, "cpu-v8");
+        engine.step_batch(3).expect("advance");
+        let digest = |engine: &CellularEngine| match engine {
+            CellularEngine::V8Cpu { world } => world.digest(),
+            _ => panic!("expected a CPU world"),
+        };
+        let before = digest(&engine);
+        let req = map_v7_render_request(
+            &Viewport::fit(meta.world, [256, 256]).expect("viewport"),
+            Look::Sphere,
+            meta.initial_color,
+            CellularFieldLayer::Energy,
+            false,
+            1.0,
+        );
+        let snap = engine.snapshot(req).expect("snapshot");
+        assert_eq!((snap.tick, snap.energy.len()), (3, 64 * 64));
+        assert!(snap.energy.iter().any(|&e| e > 0.0));
+        let row = &snap.orgs[0];
+        let picked = engine
+            .inspect_by_id_on_device(row.id, None)
+            .expect("inspect")
+            .expect("live");
+        assert_eq!(
+            (picked.tick, picked.lineage, picked.energy),
+            (3, row.lineage, f64::from(row.energy))
+        );
+        assert!(picked.chemistry.is_some());
+        let genes = engine
+            .dump_weights_by_id(row.id)
+            .expect("weights")
+            .expect("live");
+        assert_eq!(
+            genes.genome_traits.len() + genes.weights_f16_bits.len(),
+            GENOME
+        );
+        assert!(
+            engine
+                .inspect_by_id_on_device(u64::MAX, None)
+                .expect("stale pick")
+                .is_none()
+        );
+        assert_eq!(before, digest(&engine));
+    }
+
+    #[test]
     fn a_v8_world_steps_draws_saves_and_reopens_live() {
         let preset =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../presets/foam-uniform-v8.toml");
@@ -5208,6 +5546,7 @@ mod tests {
             Some(CellularKind::V8Config)
         );
         let options = CellularStudioOptions {
+            controllers: ControllerChoice::Metal,
             ab_switches: [
                 "world.width=64.0",
                 "world.height=64.0",

@@ -144,9 +144,11 @@ struct Cli {
     /// or this host's cores when fewer. No frame depends on it.
     #[arg(long, value_name = "THREADS")]
     preparation_threads: Option<NonZeroUsize>,
-    /// Where due controllers are evaluated: `metal`, `cpu` (the reference),
+    /// Evaluate due controllers with `gpu`, `vulkan` or `dx12` on Windows,
+    /// `metal`, `cpu` (the reference),
     /// `torch` (FrankenTorch's CPU kernel on the world's workers), or `auto`
-    /// (the default): Metal where this host has it and the world uses at
+    /// (the default). Windows V3–V8 prefer Vulkan. For V1/V2 auto uses
+    /// Metal where this host has it and the world uses at
     /// most 16 CPU workers, else `torch` at most 64 on Apple silicon (4
     /// elsewhere) or, there, from 25,000 organisms. No result depends on it.
     #[arg(long, default_value = "auto")]
@@ -608,6 +610,7 @@ enum Record<'a> {
         frames_per_second: u32,
         cpu_workers: usize,
         controllers: &'a str,
+        renderer: &'static str,
         memory: &'a MemoryAdmission,
         mapping: &'static str,
         meaning: &'static str,
@@ -1558,7 +1561,7 @@ fn main() -> ExitCode {
     if let Some(threads) = cli.preparation_threads {
         studio.set_preparation_threads(threads);
     }
-    if let Err(error) = studio.set_pipelined(!cli.serial_frames) {
+    if let Err(error) = studio.set_pipelined(!cfg!(windows) && !cli.serial_frames) {
         let code = fail(error.kind(), error.to_string(), 1);
         let _ = studio.close();
         return code;
@@ -1590,6 +1593,7 @@ fn main() -> ExitCode {
         frames_per_second: fps,
         cpu_workers: cli.cpu_workers.get(),
         controllers: studio.controllers(),
+        renderer: studio.renderer(),
         memory: studio.memory(),
         mapping: options.style.mapping.name(),
         meaning: options.style.mapping.meaning(),

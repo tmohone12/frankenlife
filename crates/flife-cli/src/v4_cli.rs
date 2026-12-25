@@ -387,6 +387,26 @@ fn load_v4_world_or_ckpt(path: &Path, overrides: &V4InitOverrides) -> Result<V4W
     reason = "CLI driver exposes explicit output, epoch, and render controls cleanly"
 )]
 pub fn run_v4_cpu(
+    input: &Path,
+    overrides: &V4InitOverrides,
+    ticks: u64,
+    every: u64,
+    out: Option<&Path>,
+    epochs: Option<&Path>,
+    render: Option<&Path>,
+    interval: u64,
+    camera: &V3CameraStyle,
+    emit: impl FnMut(&V4RunRecord),
+) -> Result<String, CoreError> {
+    run_v4_host(
+        "cpu", input, overrides, ticks, every, out, epochs, render, interval, camera, emit,
+    )
+}
+
+/// Run the host tick with optional Vulkan controller batches.
+#[expect(clippy::too_many_arguments, reason = "mirrors run_v4_cpu")]
+pub fn run_v4_host(
+    backend: &str,
     preset_or_ckpt: &Path,
     overrides: &V4InitOverrides,
     ticks: u64,
@@ -399,6 +419,7 @@ pub fn run_v4_cpu(
     mut emit: impl FnMut(&V4RunRecord),
 ) -> Result<String, CoreError> {
     let mut world = load_v4_world_or_ckpt(preset_or_ckpt, overrides)?;
+    let mut gpu = flife_backend_metal::cellular_device(backend)?;
 
     if let Some(dir) = epoch_dir {
         std::fs::create_dir_all(dir).map_err(|e| io_err("create epoch dir", dir, &e))?;
@@ -430,7 +451,7 @@ pub fn run_v4_cpu(
     let mut win_ticks = 0_u64;
 
     for step_idx in 1..=ticks {
-        let rep = world.step()?;
+        let rep = world.step_with(&mut gpu)?;
         win_births += rep.births;
         win_deaths += rep.deaths;
         win_refused += rep.refused_births;

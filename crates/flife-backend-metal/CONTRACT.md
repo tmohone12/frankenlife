@@ -1,5 +1,32 @@
 # flife-backend-metal contract
 
+**Windows.** The Windows-only `vulkan` module implements the flat V1/V2 controller port with
+safe wgpu calls on Vulkan and DirectX 12. Selection tries discrete then integrated hardware
+independent of vendor. The optional `FLIFE_GPU_ADAPTER` filter matches the adapter name.
+Its bank holds one two-hidden-layer topology at a time, with each width at most
+128. A slot, generation and genome identify a cached parameter row. Canonical F16 values travel
+packed and widen to F32 on read. F32 genomes stay F32. The compute pass assigns one group per
+organism, with neurons accumulating in input order. On DirectX 12 and Vulkan without F64, each
+linear layer runs separately with host `tanh_f32` between passes. The fused Vulkan path uses the core's Padé
+coefficients on a reduced argument and defers rows near a rounding boundary. Other shapes,
+duplicate slots, excess rows and invalid inputs also defer. The engine runs those rows on the
+reference and owns publication. The first batch after allocation checks accepted outputs bitwise
+against the reference. A mismatch or device error invalidates the batch and drops the cache.
+The controller report times the fused pass or final linear pass on devices with timestamp queries.
+The Windows `capabilities` probe compares a live world against the CPU digest. Equality on that
+probe does not certify every driver or input.
+
+The Windows cellular evaluator runs V3–V8 matrix products in input order, preserving V3's
+skip connections and V8's separate recurrent matrix. Activations run on the host. A world owns
+the evaluator and must use stable, unique identities with immutable controller genes. The
+evaluator caches transposed binary16 weights by identity and resets its batch cursor at the
+start of every tick. Device buffer limits cap retention, with ceilings of 8 GiB for discrete
+GPUs and 512 MiB for other devices. Additional batches stream through
+the last bank. The first 32 rows or fewer of a new bank are checked against ordered host
+arithmetic. Rows at risk of subnormal flushing use host arithmetic. A mismatch aborts the
+dispatch and invalidates the cache. `tests/cellular_vulkan.rs` compares live checkpoint encodings or digests against
+the CPU for each model. The remaining sections describe the Metal route.
+
 **Purpose.** FL-030 (`flife-w4u`), first part: every due organism's own dense controller evaluated in one fused Metal
 dispatch, bit-identical to `flife_neural::ReferenceController` (plan §10.2, §10.3, §10.7). It goes through
 FrankenTorch's generic compute gateway (`ft_kernel_metal::compute`), compiled in the gateway's IEEE-safe math mode.

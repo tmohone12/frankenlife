@@ -1,5 +1,12 @@
 # flife-store contract
 
+On Windows, use a writable local volume that supports hard links for manifest publication.
+Directory flushes use a writable directory handle with `FILE_FLAG_BACKUP_SEMANTICS`.
+Failures propagate to the caller without downgrading the requested durability.
+Windows also checks the database header before a read-only experiment open to avoid creating
+sidecar locks for non-databases. After committing an experiment result it requires a complete
+WAL checkpoint before returning success to the reporter. This cost is per run.
+
 **Purpose.** FL-035 (`flife-rmr`) is the checkpoint chunk store and its atomic manifest (plan §16.4, §16.6, §16.7,
 Appendix B.2). It publishes FL-016's checkpoints so that a crash, a cancellation, a refused storage operation or
 damage to stored bytes always leaves the last valid checkpoint recoverable. It keeps the newest valid checkpoints

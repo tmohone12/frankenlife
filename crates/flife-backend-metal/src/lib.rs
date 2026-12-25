@@ -21,6 +21,8 @@
 //! organism on the reference controller, for its exact value or its error.
 
 #![forbid(unsafe_code)]
+// wgpu's device handles carry a deep graph of Send/Sync bounds.
+#![cfg_attr(windows, recursion_limit = "512")]
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -66,6 +68,30 @@ pub mod v5;
 pub mod v6;
 pub mod v7;
 pub mod v8;
+#[cfg(windows)]
+mod vulkan;
+#[cfg(windows)]
+pub use vulkan::Graphics;
+
+pub use flife_neural::cellular::Device as CellularDevice;
+
+/// Open an evaluator for one cellular world. Explicit requests surface driver
+/// errors. Automatic selection may continue on the CPU without a GPU.
+pub fn cellular_device(backend: &str) -> Result<CellularDevice, CoreError> {
+    if matches!(backend, "vulkan" | "dx12" | "gpu") || (cfg!(windows) && backend == "auto") {
+        #[cfg(windows)]
+        match vulkan::cellular::Controllers::open(backend) {
+            Ok(device) => return Ok(Some(Box::new(device))),
+            Err(CoreError::MissingCapability { .. }) if backend == "auto" => {}
+            Err(error) => return Err(error),
+        }
+        #[cfg(not(windows))]
+        return Err(CoreError::MissingCapability {
+            capability: format!("Windows {backend}"),
+        });
+    }
+    Ok(None)
+}
 
 pub use birth::{BIRTH_OPS_WORDS, MetalBirth, ParameterBits};
 pub use chemistry::{MetalChemistry, SETTLE_OPS_WORDS};
@@ -6507,6 +6533,15 @@ impl ControllerBackend for MetalBackend {
 /// it decides only where the arithmetic runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControllerChoice {
+    /// Windows hardware selection, with either supported graphics API.
+    #[cfg(windows)]
+    Gpu,
+    /// Windows DirectX 12 compute.
+    #[cfg(windows)]
+    Dx12,
+    /// Windows Vulkan compute.
+    #[cfg(windows)]
+    Vulkan,
     /// The CPU reference alone.
     Cpu,
     /// FrankenTorch's serial population kernel on the world's CPU workers
@@ -6600,6 +6635,17 @@ pub const AUTO_TORCH_MIN_ORGANISMS: usize = 25_000;
 pub const TORCH_AT_SCALE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 impl ControllerChoice {
+    /// Windows API selection for controllers and the independent renderer.
+    #[cfg(windows)]
+    pub const fn windows_api(self) -> &'static str {
+        match self {
+            Self::Dx12 => "dx12",
+            Self::Vulkan => "vulkan",
+            Self::Gpu => "gpu",
+            Self::Auto => "auto",
+            _ => "cpu",
+        }
+    }
     /// What [`ControllerChoice::Auto`] is for a world of `organisms` on
     /// `cpu_workers` threads on this build's kind of host ([`TORCH_AT_SCALE`]),
     /// with or without a Metal device: [`ControllerChoice::auto_on`].
@@ -6664,6 +6710,11 @@ impl ControllerChoice {
             Ok(backend)
         };
         match self {
+            #[cfg(windows)]
+            Self::Vulkan | Self::Gpu | Self::Dx12 => Ok(Some(Box::new(vulkan::Vulkan::open_on(
+                budget,
+                self.windows_api(),
+            )?))),
             Self::Cpu => Ok(None),
             Self::Torch => {
                 let lanes = NonZeroUsize::new(cpu_workers).unwrap_or(NonZeroUsize::MIN);
@@ -6699,10 +6750,21 @@ impl std::str::FromStr for ControllerChoice {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
+            #[cfg(windows)]
+            "vulkan" => Ok(Self::Vulkan),
+            #[cfg(windows)]
+            "gpu" => Ok(Self::Gpu),
+            #[cfg(windows)]
+            "dx12" => Ok(Self::Dx12),
             "cpu" => Ok(Self::Cpu),
             "torch" => Ok(Self::Torch),
             "metal" => Ok(Self::Metal),
             "auto" => Ok(Self::Auto),
+            #[cfg(windows)]
+            other => Err(format!(
+                "unknown backend `{other}`, expected cpu, torch, gpu, vulkan, dx12, metal or auto"
+            )),
+            #[cfg(not(windows))]
             other => Err(format!(
                 "`{other}` is not `cpu`, `torch`, `metal` or `auto`"
             )),

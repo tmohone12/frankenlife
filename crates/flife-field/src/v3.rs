@@ -16,11 +16,12 @@
 //! - `wall_proximity`: smooth barrier proximity field in `[0, 1]`
 //! - `energy_far`: 2-level (`4x`) smoothed conserved energy density for far-octave sensing
 
-use flife_core::ledger::CompensatedSum;
+use flife_core::ledger::{CompensatedSum, add_down, sub_down};
 use flife_core::model::{V3_FIELD_PLANES, V3_MOMENT_CHANNELS, V3_MORPHOGEN_CHANNELS};
 use flife_core::numerics::exp_neg;
 use flife_core::{CoreError, TimeStep, ValidatedConfig};
 
+use crate::deposit::round_down_f32;
 use crate::footprint::BufferLimits;
 use crate::grid::FieldGrid;
 use crate::invariants::{ConeTolerance, FieldSummary};
@@ -636,13 +637,16 @@ impl V3FieldState {
                 continue;
             }
             let idx = indices[i];
-            let add_e = (amount * w) as f32;
-            if add_e <= 0.0 {
+            let before = self.data[idx];
+            // Round the destination, not just the packet. A sub-ulp payment
+            // can otherwise create a full ulp in an already populated cell.
+            // Renormalized weights can also sum to slightly more than one.
+            let offer = (amount * w).min(sub_down(amount, credited));
+            let after = round_down_f32(add_down(f64::from(before), offer));
+            let actual = f64::from(after) - f64::from(before);
+            if actual == 0.0 {
                 continue;
             }
-            let before = self.data[idx];
-            let after = before + add_e;
-            let actual = f64::from(after) - f64::from(before);
             self.data[idx] = after;
             credited += actual;
             // Deposit moment proportional to actual F32 energy credited so cone never overflows

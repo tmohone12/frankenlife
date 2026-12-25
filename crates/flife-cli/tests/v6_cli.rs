@@ -90,7 +90,7 @@ fn v6_cli_init_inv14_metal_run_score_and_protoplasm_render() {
 
     // Run 32 ticks on Metal GPU
     let opts = V6RunOptions {
-        backend: "metal".into(),
+        backend: if cfg!(windows) { "gpu" } else { "metal" }.into(),
         ticks: 32,
         every: 16,
         out_ckpt: Some(ckpt1.clone()),

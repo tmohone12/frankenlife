@@ -34,6 +34,10 @@ pub fn admit(
     let ckpt = checkpoint.map_or(0, |admission| admission.peak_bytes);
     match choice {
         ControllerChoice::Cpu => world.admit_memory(false, ckpt, render),
+        #[cfg(windows)]
+        ControllerChoice::Vulkan | ControllerChoice::Gpu | ControllerChoice::Dx12 => {
+            world.admit_memory_flat_f32(ckpt, render)
+        }
         // Every built-in accelerated backend (`CpuBackend`, `MetalBackend`)
         // implements `supports_flat_f32() == true`, reserving only the compact
         // flat-F32 buffers (`flat_f32_batched_bytes`) rather than legacy

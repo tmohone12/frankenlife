@@ -30,6 +30,7 @@
 pub mod actions;
 pub mod arena;
 pub mod backend;
+pub mod cellular;
 pub mod controller;
 pub mod sensors;
 pub mod v3_abi;

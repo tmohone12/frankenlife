@@ -511,11 +511,19 @@ impl V4World {
     ///
     /// # Errors
     /// Returns [`CoreError`] on invariant violation, numerical fault, or ledger failure.
+    pub fn step(&mut self) -> Result<V4TickMetrics, CoreError> {
+        self.step_with(&mut None)
+    }
+
+    /// Advance with the session's optional batch controller.
     #[expect(
         clippy::too_many_lines,
         reason = "single sequential 5-phase oracle keeps CPU/Metal/CUDA correspondence auditable"
     )]
-    pub fn step(&mut self) -> Result<V4TickMetrics, CoreError> {
+    pub fn step_with(
+        &mut self,
+        device: &mut flife_neural::cellular::Device,
+    ) -> Result<V4TickMetrics, CoreError> {
         let cfg = self.validated.config().clone();
         let dt_s = self.dt.seconds_per_tick();
         let grid = *self.field.grid();
@@ -892,14 +900,25 @@ impl V4World {
         let epi = &self.v4.epigenetics;
         let morph = &self.v4.morphogens;
 
-        for i in 0..n_orgs {
+        // The sensors read the old field. Keep every transfer and deposit
+        // in the original per-organism settlement order after inference.
+        let uptake = |i: usize| {
+            let c = self.org_cell[i];
+            let grant = self.org_u_req[i] * cell_grant_ratio[c];
+            let mut affinity = 0.0_f64;
+            if grant > 0.0 {
+                for k in 0..V4_MOMENT_COUNT {
+                    affinity += f64::from(self.organisms[i].expressed_chem[k]) * cell_z_dir[c][k];
+                }
+            }
+            (grant, affinity)
+        };
+        let mut settle = |i: usize,
+                          tick_ledger: &mut flife_core::ledger::TickLedger,
+                          next_field: &mut V4FieldState|
+         -> Result<f64, CoreError> {
             let oi = &self.organisms[i];
             let p1 = self.pass1[i];
-            let c = self.org_cell[i];
-            let px_i = oi.heading.cos();
-            let py_i = oi.heading.sin();
-            let perp_x_i = -py_i;
-            let perp_y_i = px_i;
 
             // Exact Pass-2 gather of incoming gap-junction ATP & contact predation gain
             let mut gap_in = 0.0_f64;
@@ -1018,18 +1037,24 @@ impl V4World {
             }
 
             // Uptake assimilation from cell `c`
-            let u_grant = self.org_u_req[i] * cell_grant_ratio[c];
+            let (u_grant, chem_match) = uptake(i);
             let mut u_gain = 0.0_f64;
-            let mut chem_match = 0.0_f64;
             if u_grant > 0.0 {
-                for k in 0..V4_MOMENT_COUNT {
-                    chem_match += f64::from(oi.expressed_chem[k]) * cell_z_dir[c][k];
-                }
                 let eff = (0.55 + 0.35 * chem_match).clamp(0.15, 0.90);
                 u_gain = (u_grant * eff).min(u_grant);
                 tick_ledger.transfer(Transfer::Uptake, u_grant, u_gain)?;
             }
 
+            Ok((oi.energy - gap_out - pred_out).max(0.0) + u_gain + gap_in + pred_in)
+        };
+        let sense = |i: usize| {
+            let oi = &self.organisms[i];
+            let p1 = self.pass1[i];
+            let (_, chem_match) = uptake(i);
+            let px_i = oi.heading.cos();
+            let py_i = oi.heading.sin();
+            let perp_x_i = -py_i;
+            let perp_y_i = px_i;
             // Build 28 body-frame SO(2)-equivariant inputs & evaluate 28 -> H -> 16 brain
             let sample = self.field.sample_local_and_grad(oi.position);
             let grad_q_par = sample.grad_energy[0] * px_i + sample.grad_energy[1] * py_i;
@@ -1084,10 +1109,38 @@ impl V4World {
                 ((nbr_e_mean - oi.energy) / e_scale).tanh() as f32,
             ];
 
-            let raw_out = if self.variant == V4ModelVariant::ChemistryOnly {
+            inputs
+        };
+        let batch = if device.is_some() && self.variant != V4ModelVariant::ChemistryOnly {
+            let sensors: Vec<_> = (0..n_orgs).map(sense).collect();
+            flife_neural::cellular::dense::<_, { V4_ACTION_WIDTH as usize }>(
+                device,
+                &sensors,
+                self.shape.hidden,
+                flife_neural::cellular::Activation::Tanh,
+                |i| {
+                    let o = &self.organisms[i];
+                    (o.id.get(), &o.genome.weights_f16)
+                },
+            )?
+        } else {
+            None
+        };
+        for i in 0..n_orgs {
+            let oi = &self.organisms[i];
+            let p1 = self.pass1[i];
+            let age_s = oi.age_ticks as f64 * dt_s;
+            let px_i = oi.heading.cos();
+            let py_i = oi.heading.sin();
+            let perp_x_i = -py_i;
+            let perp_y_i = px_i;
+            let start_e = settle(i, &mut tick_ledger, &mut next_field)?;
+            let raw_out = if let Some(y) = &batch {
+                y[i]
+            } else if self.variant == V4ModelVariant::ChemistryOnly {
                 [0.0_f32; V4_ACTION_WIDTH as usize]
             } else {
-                eval_v4_brain(&inputs, &oi.genome.weights_f16, self.shape)
+                eval_v4_brain(&sense(i), &oi.genome.weights_f16, self.shape)
             };
 
             // Decode the 16 linear outputs cleanly
@@ -1140,7 +1193,6 @@ impl V4World {
             };
 
             // Open single-spend EnergyBudget (INV-05)
-            let start_e = (oi.energy - gap_out - pred_out).max(0.0) + u_gain + gap_in + pred_in;
             let mut budget = EnergyBudget::new(start_e)?;
 
             // 1) Basal (with tight-junction osmotic membrane sealing) + Gompertz senescence

@@ -51,6 +51,7 @@
 //! §13.8's live capture).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, recursion_limit = "512")]
 
 pub mod brush;
 pub mod cellular_live;
@@ -67,6 +68,8 @@ mod pacing;
 mod session;
 mod sources;
 mod timeline;
+#[cfg(windows)]
+mod windows;
 
 pub use brush::{
     BRUSH_ENERGY, BRUSH_INTRODUCTION, BRUSH_RADIUS_POINTS, Brush, BrushSettings, ENERGY_STEPS,

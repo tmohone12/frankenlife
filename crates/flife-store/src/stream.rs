@@ -292,8 +292,8 @@ impl Stream {
             return Ok(None);
         }
         self.temporaries.push(linked.clone());
-        let file =
-            File::open(&linked).map_err(|error| storage("open linked chunk", &linked, &error))?;
+        let file = super::open_for_verification(&linked, self.durability.flushes())
+            .map_err(|error| storage("open linked chunk", &linked, &error))?;
         Ok(Some((linked, file)))
     }
 }

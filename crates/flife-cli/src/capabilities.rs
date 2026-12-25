@@ -18,7 +18,7 @@
 //!     default `auto` controllers, and whether the budget is within the
 //!     host's physical memory.
 //! - `controllers`: one entry per route, `cpu` (the reference), `torch` and
-//!   `metal`. Each is founded afresh, configured as `flife run` configures
+//!   `metal` and, on Windows, `vulkan`. Each is founded afresh, configured as `flife run` configures
 //!   it ([`configure`]), stepped, and compared with the reference's world at
 //!   the same tick. A [`RouteStatus`] says what that established:
 //!   - The reference is `verified` when it reaches the pinned world, and
@@ -204,7 +204,7 @@ impl RouteStatus {
 /// One controller route, run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Route {
-    /// The `--controllers` value: `cpu`, `torch` or `metal`.
+    /// The explicit `--controllers` value.
     pub route: &'static str,
     /// What running it established.
     pub status: RouteStatus,
@@ -265,7 +265,7 @@ pub struct Capabilities {
     pub host: Host,
     /// The world the routes ran.
     pub world: ProbedWorld,
-    /// `cpu`, `torch` and `metal`, run.
+    /// `cpu`, `torch`, `metal` and (on Windows) `vulkan`, run.
     pub controllers: Vec<Route>,
     /// What `--controllers auto` takes.
     pub auto: Auto,
@@ -294,6 +294,10 @@ impl Capabilities {
 /// The `--controllers` name of a route.
 const fn route_name(choice: ControllerChoice) -> &'static str {
     match choice {
+        #[cfg(windows)]
+        ControllerChoice::Vulkan | ControllerChoice::Gpu | ControllerChoice::Dx12 => {
+            choice.windows_api()
+        }
         ControllerChoice::Cpu => "cpu",
         ControllerChoice::Torch => "torch",
         ControllerChoice::Metal => "metal",
@@ -518,6 +522,16 @@ pub fn capabilities(
         reference_route(&reference, pinned),
         compared_route(ControllerChoice::Torch, torch, &reference),
         compared_route(ControllerChoice::Metal, metal, &reference),
+        #[cfg(windows)]
+        {
+            let ((), vulkan) = run_route(config, ControllerChoice::Vulkan, options, |_| ())?;
+            compared_route(ControllerChoice::Vulkan, vulkan, &reference)
+        },
+        #[cfg(windows)]
+        {
+            let ((), dx12) = run_route(config, ControllerChoice::Dx12, options, |_| ())?;
+            compared_route(ControllerChoice::Dx12, dx12, &reference)
+        },
     ];
 
     let model = config.config();

@@ -79,6 +79,38 @@ struct Act {
     died: bool,
 }
 
+struct Sensed {
+    words: Block,
+    here: usize,
+    crowd: f32,
+    level: [f32; CHANNELS],
+    gx: [f32; CHANNELS],
+    gy: [f32; CHANNELS],
+    input: [f32; INPUTS + HIDDEN],
+}
+
+// V8 rounds hidden values to multiples of 1/1024 in [-1,1]. All nonzero
+// values are normal and exactly representable in binary16, including ±1.
+fn memory_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) as u16) & 0x8000;
+    let mag = bits & 0x7fff_ffff;
+    sign | (mag.saturating_sub(0x3800_0000) >> 13) as u16
+}
+
+#[test]
+fn recurrent_storage_matches_binary16_on_the_entire_v8_lattice() {
+    for i in 0..=1024 {
+        let x = i as f32 / 1024.0;
+        for value in [x, -x] {
+            assert_eq!(
+                memory_bits(value),
+                F16::from_f64(f64::from(value)).to_bits()
+            );
+        }
+    }
+}
+
 fn organism_draw(
     rng: &SemanticRng,
     id: u64,
@@ -202,6 +234,16 @@ impl V8World {
     /// # Errors
     /// [`CoreError`] when identities run out or a draw is refused.
     pub fn step(&mut self) -> Result<V8TickSummary, CoreError> {
+        self.step_with(&mut None)
+    }
+
+    /// Batch sensing and inference against the same immutable field. Settle
+    /// quanta only after all actions, in the original slot order.
+    pub fn step_with(
+        &mut self,
+        device: &mut flife_neural::cellular::Device,
+    ) -> Result<V8TickSummary, CoreError> {
+        use flife_neural::cellular::{Activation, Genes, Row, Shape};
         let tick = self.state.tick;
         let before = self.state.energies();
         let lights = self.medium.advance_sources(tick, &mut self.state.sources)?;
@@ -212,17 +254,73 @@ impl V8World {
 
         let size = [self.medium.width, self.medium.height];
         self.counts.fill(0);
-        for cell in self.state.cells.iter().filter(|c| c.alive()) {
+        // The count and sensing phases use the same addressed random block.
+        // Keep it once, in slot order, including the sampled grid position.
+        let mut draws = Vec::new();
+        for (slot, cell) in self
+            .state
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.alive())
+        {
             let words = organism_draw(&self.rng, cell.key, tick, LaneKind::Step)?;
-            self.counts[standing_on(cell.pos, words[2], size)] += 1;
+            let here = standing_on(cell.pos, words[2], size);
+            self.counts[here] += 1;
+            draws.push((slot, here, words));
         }
 
         let mut summary = V8TickSummary::default();
         let mut heat = flows.decayed;
         let mut wants = Vec::new();
-        for slot in 0..self.state.cells.len() {
-            if self.state.cells[slot].alive() {
-                let act = self.live(slot, tick)?;
+        let mut sensed = Vec::with_capacity(if device.is_some() {
+            draws.len().min(32768)
+        } else {
+            1
+        });
+        let mut outputs = Vec::new();
+        let mut hidden = Vec::new();
+        let block = if device.is_some() { 32768 } else { 1 };
+        if let Some(gpu) = device {
+            gpu.begin_tick();
+        }
+        for chunk in draws.chunks(block) {
+            sensed.clear();
+            for &(slot, here, words) in chunk {
+                sensed.push((slot, self.sense(slot, here, words)));
+            }
+            let ran = if let Some(gpu) = device {
+                let rows: Vec<_> = sensed
+                    .iter()
+                    .map(|(slot, x)| Row {
+                        id: self.state.cells[*slot].id,
+                        inputs: &x.input,
+                        weights: Genes::Bits(
+                            &self.state.genomes[slot * GENOME + INPUT_WEIGHTS..(slot + 1) * GENOME],
+                        ),
+                    })
+                    .collect();
+                outputs.resize(rows.len(), [0.0; OUTPUTS]);
+                hidden.resize(rows.len(), [0.0; HIDDEN]);
+                gpu.evaluate(
+                    Shape {
+                        inputs: INPUTS,
+                        recurrent: HIDDEN,
+                        hidden: HIDDEN,
+                        outputs: OUTPUTS,
+                        skip: 0,
+                        activation: Activation::V8,
+                    },
+                    &rows,
+                    outputs.as_flattened_mut(),
+                    hidden.as_flattened_mut(),
+                )?
+            } else {
+                false
+            };
+            for (i, (slot, sensors)) in sensed.drain(..).enumerate() {
+                let result = ran.then(|| (hidden[i], outputs[i]));
+                let act = self.live(slot, sensors, result);
                 heat += act.heat;
                 summary.deaths += u64::from(act.died);
                 if act.birth_share > 0.0 {
@@ -280,19 +378,10 @@ impl V8World {
         Ok(summary)
     }
 
-    /// Advance one organism: sense, think, eat, move, spend and write back.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the organism rule reads in one order, the order the Metal kernel repeats"
-    )]
-    fn live(&mut self, slot: usize, tick: u64) -> Result<Act, CoreError> {
+    fn sense(&self, slot: usize, here: usize, words: Block) -> Sensed {
         let (w, h) = (self.medium.width, self.medium.height);
         let v8 = &self.v8;
-        let mut cell = self.state.cells[slot];
-        let words = organism_draw(&self.rng, cell.key, tick, LaneKind::Step)?;
-        let genome = &self.state.genomes[slot * GENOME..(slot + 1) * GENOME];
-        let gene = |i: usize| F16::from_bits(genome[i]).to_f32();
-
+        let cell = self.state.cells[slot];
         // Sense: a quadratic B-spline value and its continuous gradient.
         let (qx, qy) = (cell.pos[0] - 0.5, cell.pos[1] - 0.5);
         let (bx, by) = ((qx + 0.5).floor(), (qy + 0.5).floor());
@@ -313,7 +402,7 @@ impl V8World {
         }
         let floor = v8.sensing.presence_floor as f32;
         let gain = v8.sensing.gradient_gain as f32;
-        let mut input = [0.0_f32; INPUTS];
+        let mut input = [0.0_f32; INPUTS + HIDDEN];
         for c in 0..CHANNELS {
             let scale = 1.0 / (level[c] + floor);
             gx[c] *= scale;
@@ -322,7 +411,6 @@ impl V8World {
             input[CHANNELS + c] = (gx[c] * gain).clamp(-2.0, 2.0);
             input[2 * CHANNELS + c] = (gy[c] * gain).clamp(-2.0, 2.0);
         }
-        let here = standing_on(cell.pos, words[2], [w, h]);
         let crowd = self.counts[here].max(1) as f32;
         input[96] = math::tanh(cell.energy / v8.sensing.energy_scale as f32);
         input[97] = 1.0;
@@ -332,31 +420,74 @@ impl V8World {
         input[101] = 2.0 * uniform((words[3] >> 32) as u32) - 1.0;
         input[102] = (cell.age as f32 * 0.0005).min(1.0);
 
-        // Think: one recurrent layer. Hidden values are multiples of 1/1024.
-        let memory = &mut self.state.hidden[slot * HIDDEN..(slot + 1) * HIDDEN];
-        let mut last = [0.0_f32; HIDDEN];
-        for (value, &bits) in last.iter_mut().zip(memory.iter()) {
+        let memory = &self.state.hidden[slot * HIDDEN..(slot + 1) * HIDDEN];
+        for (value, &bits) in input[INPUTS..].iter_mut().zip(memory.iter()) {
             *value = F16::from_bits(bits).to_f32();
         }
-        let mut hidden = [0.0_f32; HIDDEN];
-        for (k, value) in hidden.iter_mut().enumerate() {
-            let mut z = gene(HIDDEN_BIASES + k);
-            for (j, x) in input.iter().enumerate() {
-                z += gene(INPUT_WEIGHTS + k * INPUTS + j) * x;
-            }
-            for (j, x) in last.iter().enumerate() {
-                z += gene(RECURRENT_WEIGHTS + k * HIDDEN + j) * x;
-            }
-            *value = (math::tanh(z) * 1024.0).round_ties_even() * (1.0 / 1024.0);
-            memory[k] = F16::from_f64(f64::from(*value)).to_bits();
+        Sensed {
+            words,
+            here,
+            crowd,
+            level,
+            gx,
+            gy,
+            input,
         }
-        let mut output = [0.0_f32; OUTPUTS];
-        for (k, value) in output.iter_mut().enumerate() {
-            let mut z = gene(OUTPUT_BIASES + k);
-            for (j, x) in hidden.iter().enumerate() {
-                z += gene(OUTPUT_WEIGHTS + k * HIDDEN + j) * x;
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ordered organism settlement and scalar inference"
+    )]
+    fn live(
+        &mut self,
+        slot: usize,
+        sensors: Sensed,
+        result: Option<([f32; HIDDEN], [f32; OUTPUTS])>,
+    ) -> Act {
+        let Sensed {
+            words,
+            here,
+            crowd,
+            level,
+            gx,
+            gy,
+            input,
+        } = sensors;
+        let (w, h) = (self.medium.width, self.medium.height);
+        let v8 = &self.v8;
+        let mut cell = self.state.cells[slot];
+        let genome = &self.state.genomes[slot * GENOME..(slot + 1) * GENOME];
+        let gene = |i: usize| F16::from_bits(genome[i]).to_f32();
+        let (hidden, output) = result.unwrap_or_else(|| {
+            let (input, last) = input.split_at(INPUTS);
+            let mut hidden = [0.0_f32; HIDDEN];
+            for (k, value) in hidden.iter_mut().enumerate() {
+                let mut z = gene(HIDDEN_BIASES + k);
+                for (j, x) in input.iter().enumerate() {
+                    z += gene(INPUT_WEIGHTS + k * INPUTS + j) * x;
+                }
+                for (j, x) in last.iter().enumerate() {
+                    z += gene(RECURRENT_WEIGHTS + k * HIDDEN + j) * x;
+                }
+                *value = (math::tanh(z) * 1024.0).round_ties_even() * (1.0 / 1024.0);
             }
-            *value = z;
+            let mut output = [0.0_f32; OUTPUTS];
+            for (k, value) in output.iter_mut().enumerate() {
+                let mut z = gene(OUTPUT_BIASES + k);
+                for (j, x) in hidden.iter().enumerate() {
+                    z += gene(OUTPUT_WEIGHTS + k * HIDDEN + j) * x;
+                }
+                *value = z;
+            }
+
+            (hidden, output)
+        });
+        for (dst, x) in self.state.hidden[slot * HIDDEN..(slot + 1) * HIDDEN]
+            .iter_mut()
+            .zip(hidden)
+        {
+            *dst = memory_bits(x);
         }
 
         // Aim: a sharp softmax over the channels.
@@ -456,7 +587,7 @@ impl V8World {
             cell = V8Cell::default();
         }
         self.state.cells[slot] = cell;
-        Ok(Act {
+        Act {
             heat,
             birth_share: if ready {
                 math::sigmoid(output[1]).clamp(0.15, 0.85)
@@ -464,7 +595,7 @@ impl V8World {
                 0.0
             },
             died,
-        })
+        }
     }
 
     /// Divide the organism in `slot`, its child taking `child`. Returns the heat.

@@ -1094,8 +1094,7 @@ pub fn create(run_dir: &Path, config: &ValidatedConfig) -> Result<(), CoreError>
     drop(file);
     fs::rename(&temporary, &path)
         .map_err(|error| storage("write run configuration", &path, &error))?;
-    File::open(run_dir)
-        .and_then(|directory| directory.sync_all())
+    flife_store::sync_directory(run_dir)
         .map_err(|error| storage("flush run directory", run_dir, &error))
 }
 
@@ -1146,8 +1145,7 @@ fn write_manifest_files(
     fs::rename(&temporary, &path)
         .map_err(|error| storage("publish run manifest", &path, &error))?;
     if durability == StoreDurability::PowerLoss {
-        File::open(run_dir)
-            .and_then(|directory| directory.sync_all())
+        flife_store::sync_directory(run_dir)
             .map_err(|error| storage("flush run directory", run_dir, &error))?;
     }
     Ok(())
@@ -1181,8 +1179,9 @@ fn archive_interval(
     match staged.persist_noclobber(&path) {
         Ok(_) => {}
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = File::open(&path)
-                .map_err(|error| storage("open existing wall interval", &path, &error))?;
+            let existing =
+                flife_store::open_for_verification(&path, durability == StoreDurability::PowerLoss)
+                    .map_err(|error| storage("open existing wall interval", &path, &error))?;
             let mut saved = Vec::with_capacity(bytes.len());
             (&existing)
                 .take((bytes.len() as u64).saturating_add(1))
@@ -1203,8 +1202,7 @@ fn archive_interval(
         Err(error) => return Err(storage("publish wall interval", &path, &error.error)),
     }
     if durability == StoreDurability::PowerLoss {
-        File::open(&directory)
-            .and_then(|directory| directory.sync_all())
+        flife_store::sync_directory(&directory)
             .map_err(|error| storage("flush interval directory", &directory, &error))?;
     }
     Ok(())
